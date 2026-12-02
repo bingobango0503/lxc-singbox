@@ -276,13 +276,13 @@ pkg_remove_tracked() {
     [ -z "$LSB_PKG_MGR" ] && os_detect
     for p in $(pkg_list_tracked_present); do
         if [ "$LSB_PKG_MGR" = "apt" ] && command -v apt-cache >/dev/null 2>&1; then
-            rdeps="$(apt-cache rdepends --installed "$p" 2>/dev/null | awk 'NR>2 && $1 !~ /^\|?'"$p"'$/ {print $1}' | head -n 1)"
+            rdeps="$(apt-cache rdepends --installed --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "$p" 2>/dev/null | awk 'NR>2 && $1 !~ /^\|?'"$p"'$/ {print $1}' | head -n 1)"
             if [ -n "$rdeps" ]; then
                 skipped="${skipped} ${p}(被${rdeps}依赖)"
                 continue
             fi
         elif [ "$LSB_PKG_MGR" = "apk" ]; then
-            rdeps="$(apk info -R "$p" 2>/dev/null | awk 'NR>1 && NF>0 {print $1}' | head -n 1)"
+            rdeps="$(apk info -r "$p" 2>/dev/null | awk 'NR>1 && NF>0 {print $1}' | head -n 1)"
             if [ -n "$rdeps" ]; then
                 skipped="${skipped} ${p}(被${rdeps}依赖)"
                 continue
