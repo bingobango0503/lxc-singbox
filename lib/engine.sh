@@ -194,13 +194,12 @@ engine_render_config() {
         --arg key "$key_path" \
         --arg log_file "$LSB_SINGBOX_LOG" \
         '
-        (.users | map({(.id): (.enabled == true)}) | add // {}) as $umap |
         (.meta.log_level // "error") as $lvl |
         (.meta.outbound_strategy // "auto") as $ost |
         (.security.block_private_ssrf // true) as $blk_priv |
 
         def active_nodes:
-            [.nodes[]? | select(.enabled == true and (.status // "active") == "active" and ($umap[.user_id] // false))];
+            [.nodes[]? | select(.enabled == true and (.status // "active") == "active")];
 
         def build_inbound:
             if .protocol == "vless-reality" then

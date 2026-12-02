@@ -8,14 +8,23 @@ db_init() {
     chmod 700 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_BACKUP_DIR" 2>/dev/null || true
 
     if [ -f "$LSB_DB_FILE" ] && jq -e '.schema_version' "$LSB_DB_FILE" >/dev/null 2>&1; then
-        # Seamless schema migration for v1.1.0 meta fields & orphan user_id auto-repair
+        # Seamless schema migration for v1.3.0 unified node/tenant model
         db_mutate '
             .meta.server_name //= "" |
             .meta.max_port_mappings //= 0 |
             .meta.host_bandwidth_mbps //= 0 |
             .meta.host_reset_day //= 0 |
             .meta.lxc_tcp_tune //= false |
-            .meta.initialized //= false
+            .meta.initialized //= false |
+            ((.users // []) | map({(.id): .}) | add // {}) as $umap |
+            .nodes = [
+                (.nodes // [])[] |
+                ($umap[.user_id // ""] // null) as $u |
+                (if ((.local_note // "") == "" and $u != null) then
+                    .local_note = (if ($u.local_note // "") != "" then $u.local_note else ($u.name // "") end)
+                 else . end) |
+                (if ($u != null and $u.enabled == false) then .enabled = false else . end)
+            ]
         ' >/dev/null 2>&1 || true
         return 0
     fi
@@ -70,19 +79,9 @@ db_init() {
         }' | atomic_write_file "$LSB_DB_FILE" 600
 }
 
-# Repair any legacy orphan node with empty user_id if a user exists (returns 0 if repaired, 1 if clean)
+# Keep safe no-op for backward compatibility (v1.3.0 nodes are self-contained without user_id dependency)
 db_repair_orphan_nodes() {
-    [ ! -f "$LSB_DB_FILE" ] && return 1
-    local orphan_cnt first_uid
-    orphan_cnt="$(jq -r '[.nodes[]? | select((.user_id // "") == "")] | length' "$LSB_DB_FILE" 2>/dev/null || echo 0)"
-    [ "${orphan_cnt:-0}" -eq 0 ] && return 1
-    first_uid="$(jq -r '.users[0]?.id // empty' "$LSB_DB_FILE" 2>/dev/null || true)"
-    [ -z "$first_uid" ] && return 1
-    db_mutate --arg uid "$first_uid" '
-        .nodes = [.nodes[] | if (.user_id // "") == "" then .user_id = $uid else . end]
-    ' >/dev/null 2>&1 || return 1
-    log_warn "检测到 ${orphan_cnt} 条历史节点缺少归属用户 ID，已自动关联到 ${first_uid}。"
-    return 0
+    return 1
 }
 
 # Read-only jq query against db.json
@@ -108,19 +107,43 @@ db_mutate() {
     mv -f "$tmp" "$LSB_DB_FILE"
 }
 
-# Generate next sequential ID: db_next_id users u_ -> u_001
+# Generate next compact node ID: n01, n02, ... (compatible with legacy n_001 numbering)
 db_next_id() {
-    local array_key="$1"
-    local prefix="$2"
+    local array_key="${1:-nodes}"
+    local prefix="${2:-n}"
     local max_num
-    max_num="$(jq -r --arg k "$array_key" --arg p "$prefix" '
-        (.[$k] // [])
-        | map(.id // "")
-        | map(select(startswith($p)))
-        | map(ltrimstr($p) | tonumber? // 0)
-        | (max // 0)
-    ' "$LSB_DB_FILE")"
-    printf '%s%03d\n' "$prefix" "$((max_num + 1))"
+    max_num="$(jq -r --arg k "$array_key" '.[$k][]?.id // empty' "$LSB_DB_FILE" 2>/dev/null \
+        | sed 's/^[^0-9]*//' \
+        | awk 'BEGIN{m=0} /^[0-9]+$/{v=$1+0; if(v>m) m=v} END{print m}')"
+    printf '%s%02d\n' "$prefix" "$((max_num + 1))"
+}
+
+# Resolve shorthand node selector: accepts "n01", "N01", "1", "01", or legacy "n_001"
+db_resolve_node_id() {
+    local inp="$1"
+    [ -z "$inp" ] && return 1
+    # Exact match first
+    if jq -e --arg id "$inp" '.nodes[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
+        printf '%s\n' "$inp"
+        return 0
+    fi
+    # Numeric shorthand (e.g. "1" -> "n01" or "n_001")
+    local num
+    num="$(printf '%s' "$inp" | sed 's/^[nN]_\{0,1\}//')"
+    if is_uint "$num"; then
+        local c1 c2
+        c1="$(printf 'n%02d' "$num")"
+        c2="$(printf 'n_%03d' "$num")"
+        if jq -e --arg id "$c1" '.nodes[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
+            printf '%s\n' "$c1"
+            return 0
+        fi
+        if jq -e --arg id "$c2" '.nodes[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
+            printf '%s\n' "$c2"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 # Snapshot db.json before multi-step mutations

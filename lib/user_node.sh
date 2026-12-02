@@ -1,7 +1,9 @@
 #!/bin/sh
 # lxc-singbox - user_node.sh
-# 3x-ui-inspired multi-tenant user & protocol-node lifecycle management,
-# live traffic monitoring, oversell dashboard, share links, and on-demand QR.
+# Unified tenant/node lifecycle management (1 node = 1 tenant/rental slot, IDs n01/n02/...),
+# live traffic & oversell dashboard, clean share links, and on-demand QR code.
+
+LSB_PROMPT_RES=""
 
 # Helper: resolve date input (empty=permanent, +N=N days from today, YYYY-MM-DD=exact date)
 un_parse_expire_input() {
@@ -28,81 +30,6 @@ un_parse_expire_input() {
             ;;
     esac
 }
-
-# Print formatted user table (with aggregated traffic & quotas)
-user_list_table() {
-    quota_sync_counters >/dev/null 2>&1 || true
-    local cnt
-    cnt="$(db_get '.users | length')"
-    printf '\n%s=== 用户列表 (共 %s 位租户) ===%s\n' "$C_BOLD" "$cnt" "$C_RESET"
-    if [ "${cnt:-0}" -eq 0 ]; then
-        printf '  (暂无用户，请先创建节点或新增用户)\n'
-        return 0
-    fi
-
-    printf '%s%s %s %s %s %s %s %s%s\n' "$C_CYAN" \
-        "$(pad_right "用户ID" 8)" \
-        "$(pad_right "用户名" 14)" \
-        "$(pad_right "状态" 6)" \
-        "$(pad_right "节点" 6)" \
-        "$(pad_right "计费已用 / 配额" 22)" \
-        "$(pad_right "仅本机备注" 24)" \
-        "" "$C_RESET"
-    hr
-
-    local rows uid uname enabled ncnt used quota note st_txt traffic_txt
-    rows="$(jq -r '
-        .nodes as $all_nodes |
-        .users[]? |
-        .id as $uid |
-        ([$all_nodes[]? | select(.user_id == $uid)]) as $unodes |
-        ([$unodes[] |
-            (if (.billing_mode // "both") == "out_only" then (.used_down_bytes // 0)
-             else ((.used_up_bytes // 0) + (.used_down_bytes // 0)) end) * (.rate_multiplier // 1.0)
-         ] | add // 0 | floor) as $used |
-        ([$unodes[] | select((.quota_bytes // 0) > 0) | .quota_bytes] | add // 0) as $qsum |
-        ([$unodes[] | select((.quota_bytes // 0) <= 0)] | length) as $unlim |
-        [
-            .id,
-            .name,
-            (if .enabled then "1" else "0" end),
-            ($unodes | length | tostring),
-            ($used | tostring),
-            ($qsum | tostring),
-            ($unlim | tostring),
-            (if (.local_note // "") == "" then "-" else .local_note end)
-        ] | join("\t")
-    ' "$LSB_DB_FILE")"
-
-    local unlim
-    while IFS='	' read -r uid uname enabled ncnt used quota unlim note; do
-        [ -z "$uid" ] && continue
-        if [ "$enabled" = "1" ]; then
-            st_txt="启用"
-        else
-            st_txt="停用"
-        fi
-        if [ "$quota" -gt 0 ] && [ "$unlim" -eq 0 ]; then
-            traffic_txt="$(format_bytes "$used") / $(format_bytes "$quota")"
-        elif [ "$quota" -gt 0 ]; then
-            traffic_txt="$(format_bytes "$used") / $(format_bytes "$quota")+"
-        else
-            traffic_txt="$(format_bytes "$used") / 不限"
-        fi
-        printf '%s %s %s %s %s %s\n' \
-            "$(pad_right "$uid" 8)" \
-            "$(pad_right "$uname" 14)" \
-            "$(pad_right "$st_txt" 6)" \
-            "$(pad_right "$ncnt" 6)" \
-            "$(pad_right "$traffic_txt" 22)" \
-            "$(pad_right "$note" 24)"
-    done <<EOF
-$rows
-EOF
-}
-
-# Global return slot to avoid POSIX sh local variable shadowing bugs with eval
-LSB_SELECTED_UID=""
 
 # Show current host traffic budget & remaining unallocated quota (purely informational)
 un_print_host_quota_hint() {
@@ -189,200 +116,40 @@ un_prompt_max_ips() {
     LSB_PROMPT_RES="$_val"
 }
 
-# Interactive add user; stores created user_id in global LSB_SELECTED_UID
-user_create_interactive() {
-    local uname note new_uid now
-    LSB_SELECTED_UID=""
-    printf '\n%s--- 新增租户用户 ---%s\n' "$C_BOLD" "$C_RESET"
-    un_print_host_quota_hint
-    prompt_input uname "请输入用户名（字母/数字/短横线，如 zhangsan）" ""
-    uname="$(printf '%s' "$uname" | tr -cd 'A-Za-z0-9._-')"
-    if [ -z "$uname" ]; then
-        log_err "用户名不能为空（且仅支持字母/数字/._-）。"
-        return 1
-    fi
-    if jq -e --arg n "$uname" '.users[]? | select(.name == $n)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-        log_err "用户名 ${uname} 已存在。"
-        return 1
-    fi
-
-    prompt_input note "仅本机可见备注（如 月付10元-微信xxx，可留空）" ""
-    new_uid="$(db_next_id users u_)"
-    now="$(date +%s)"
-
-    db_mutate \
-        --arg id "$new_uid" \
-        --arg name "$uname" \
-        --arg note "$note" \
-        --argjson now "$now" \
-        '.users += [{id:$id, name:$name, local_note:$note, enabled:true, created_at:$now}]' || return 1
-
-    log_ok "已创建用户: ${uname} (${new_uid})"
-    LSB_SELECTED_UID="$new_uid"
-    return 0
-}
-
-# Select an existing user or create a new one; stores result in global LSB_SELECTED_UID
-user_select_or_create() {
-    local cnt choice found_uid="" first_uid
-    LSB_SELECTED_UID=""
-    cnt="$(db_get '.users | length')"
-    if [ "${cnt:-0}" -eq 0 ]; then
-        log_info "当前尚无用户，先创建一个租户用户："
-        user_create_interactive
-        return $?
-    fi
-
-    user_list_table
-    first_uid="$(db_get '.users[0].id // "u_001"')"
-    printf '\n  %sN)%s 新建一个用户\n' "$C_GREEN" "$C_RESET"
-    prompt_input choice "请输入归属用户 ID（如 ${first_uid}）或用户名，输入 N 新建" "$first_uid"
-    case "$choice" in
-        n|N|new|NEW)
-            user_create_interactive
-            return $?
-            ;;
-        *)
-            if jq -e --arg id "$choice" '.users[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-                found_uid="$choice"
-            else
-                found_uid="$(jq -r --arg n "$choice" '.users[]? | select(.name == $n) | .id' "$LSB_DB_FILE" | head -n 1)"
-            fi
-            if [ -z "$found_uid" ]; then
-                log_err "未找到用户: $choice"
-                return 1
-            fi
-            LSB_SELECTED_UID="$found_uid"
-            return 0
-            ;;
-    esac
-}
-
-user_manage_single() {
-    user_list_table
-    local target uid
-    printf '\n'
-    prompt_input target "请输入要管理的用户 ID 或用户名（回车返回）" ""
-    [ -z "$target" ] && return 0
-
-    uid="$(jq -r --arg t "$target" '.users[]? | select(.id == $t or .name == $t) | .id' "$LSB_DB_FILE" | head -n 1)"
-    if [ -z "$uid" ]; then
-        log_err "未找到用户: $target"
-        return 1
-    fi
-
-    while true; do
-        local ujson uname note enabled
-        ujson="$(jq -c --arg id "$uid" '.users[]? | select(.id == $id)' "$LSB_DB_FILE")"
-        [ -z "$ujson" ] && return 0
-        uname="$(printf '%s' "$ujson" | jq -r '.name')"
-        note="$(printf '%s' "$ujson" | jq -r '.local_note // "-"')"
-        enabled="$(printf '%s' "$ujson" | jq -r '.enabled')"
-
-        printf '\n%s=== 管理用户: %s (%s) ===%s\n' "$C_BOLD" "$uname" "$uid" "$C_RESET"
-        printf '状态: %s   仅本机备注: %s\n' "$( [ "$enabled" = "true" ] && echo "启用" || echo "已停用" )" "$note"
-        printf '  1) 修改仅本机可见备注\n'
-        printf '  2) %s该用户（联动旗下所有节点）\n' "$( [ "$enabled" = "true" ] && echo "停用" || echo "启用" )"
-        printf '  3) 查看该用户旗下所有节点与分享链接\n'
-        printf '  4) 一键重置该用户所有节点已用流量\n'
-        printf '  5) 删除该用户（连同旗下所有节点）\n'
-        printf '  0) 返回\n'
-        local act=""
-        prompt_input act "请选择" "0"
-        case "$act" in
-            1)
-                local new_note=""
-                prompt_input new_note "输入新的仅本机可见备注" "$note"
-                db_mutate --arg id "$uid" --arg n "$new_note" '(.users[] | select(.id == $id)).local_note = $n'
-                log_ok "已更新用户备注。"
-                ;;
-            2)
-                local next_en="true"
-                [ "$enabled" = "true" ] && next_en="false"
-                db_mutate --arg id "$uid" --argjson e "$next_en" '(.users[] | select(.id == $id)).enabled = $e'
-                engine_apply_all && log_ok "用户状态已更新并生效。"
-                ;;
-            3)
-                printf '\n%s--- 用户 %s 的节点分享链接 ---%s\n' "$C_CYAN" "$uname" "$C_RESET"
-                local nids nid uri
-                nids="$(jq -r --arg u "$uid" '.nodes[]? | select(.user_id == $u) | .id' "$LSB_DB_FILE")"
-                if [ -z "$nids" ]; then
-                    printf '  (该用户下暂无节点)\n'
-                else
-                    for nid in $nids; do
-                        local p lnote
-                        p="$(jq -r --arg id "$nid" '.nodes[]? | select(.id == $id) | .protocol' "$LSB_DB_FILE")"
-                        lnote="$(jq -r --arg id "$nid" '.nodes[]? | select(.id == $id) | .local_note // "-"' "$LSB_DB_FILE")"
-                        uri="$(proto_build_uri "$nid")"
-                        printf '%s[%s | %s | 本机备注: %s]%s\n%s\n\n' "$C_GRAY" "$nid" "$(proto_label "$p")" "$lnote" "$C_RESET" "$uri"
-                    done
-                fi
-                press_any_key
-                ;;
-            4)
-                if confirm_yn "确定清零用户 ${uname} 名下所有节点的已用流量吗？" "n"; then
-                    quota_sync_counters >/dev/null 2>&1 || true
-                    db_mutate --arg u "$uid" '
-                        .nodes = [.nodes[] | if .user_id == $u then
-                            .used_up_bytes = 0 | .used_down_bytes = 0 |
-                            (if (.status // "") == "quota_exceeded" then .status = "active" | .status_reason = "" else . end)
-                        else . end]
-                    '
-                    engine_apply_all && log_ok "已清零该用户流量并刷新规则。"
-                fi
-                ;;
-            5)
-                if confirm_yn "确定删除用户 ${uname} 及其名下所有节点吗？（不可恢复）" "n"; then
-                    local ports p
-                    ports="$(jq -r --arg u "$uid" '.nodes[]? | select(.user_id == $u) | .listen_port' "$LSB_DB_FILE")"
-                    db_mutate --arg u "$uid" '.nodes = [.nodes[] | select(.user_id != $u)] | .users = [.users[] | select(.id != $u)]'
-                    for p in $ports; do fw_kill_port_conns "$p"; done
-                    engine_apply_all && log_ok "已删除用户 ${uname} 及其全部节点。"
-                    return 0
-                fi
-                ;;
-            0) return 0 ;;
-        esac
-    done
-}
-
-# Print formatted node list table with traffic, limits, expiry, and local-only remarks
+# Print unified tenant/node list table (with dedicated Expiry Date & Local-Only Remark columns)
 node_list_table() {
     quota_sync_counters >/dev/null 2>&1 || true
     local cnt
     cnt="$(db_get '.nodes | length')"
-    printf '\n%s=== 节点列表 (共 %s 条协议节点) ===%s\n' "$C_BOLD" "$cnt" "$C_RESET"
+    printf '\n%s=== 节点 / 租户列表 (共 %s 条) ===%s\n' "$C_BOLD" "$cnt" "$C_RESET"
     if [ "${cnt:-0}" -eq 0 ]; then
-        printf '  (暂无节点，请选择「新增节点」创建第一条协议)\n'
+        printf '  (暂无节点，请选择「1) 新增节点」创建第一条协议)\n'
         return 0
     fi
 
     printf '%s%s %s %s %s %s %s %s %s%s\n' "$C_CYAN" \
-        "$(pad_right "ID" 6)" \
-        "$(pad_right "用户" 10)" \
+        "$(pad_right "ID" 5)" \
         "$(pad_right "协议" 13)" \
-        "$(pad_right "端口(内/外)" 12)" \
+        "$(pad_right "端口" 11)" \
         "$(pad_right "状态" 6)" \
         "$(pad_right "计费流量 / 上限" 21)" \
-        "$(pad_right "限速/并发/IP" 14)" \
-        "$(pad_right "到期日 | 本机备注" 24)" \
+        "$(pad_right "限速/并发/IP" 13)" \
+        "$(pad_right "到期日" 11)" \
+        "$(pad_right "仅本机备注" 20)" \
         "$C_RESET"
     hr
 
     local rows
     rows="$(jq -r '
-        (.users | map({(.id): {name:.name, enabled:(.enabled == true)}}) | add // {}) as $umap |
         .nodes[]? |
-        ($umap[.user_id] // {name:.user_id, enabled:false}) as $u |
         ((if (.billing_mode // "both") == "out_only" then (.used_down_bytes // 0)
           else ((.used_up_bytes // 0) + (.used_down_bytes // 0)) end) * (.rate_multiplier // 1.0) | floor) as $billed |
-        (if (.enabled != true) or ($u.enabled != true) then "停用"
+        (if (.enabled != true) then "停用"
          elif (.status // "active") == "expired" then "到期"
          elif (.status // "active") == "quota_exceeded" then "超量"
          else "正常" end) as $st |
         [
             .id,
-            $u.name,
             .protocol,
             (.listen_port | tostring),
             ((.public_port // .listen_port) | tostring),
@@ -397,8 +164,8 @@ node_list_table() {
         ] | join("\t")
     ' "$LSB_DB_FILE")"
 
-    local nid uname proto lport pport st billed quota spd mconn mip exp note port_s traf_s lim_s exp_note
-    while IFS='	' read -r nid uname proto lport pport st billed quota spd mconn mip exp note; do
+    local nid proto lport pport st billed quota spd mconn mip exp note port_s traf_s lim_s
+    while IFS='	' read -r nid proto lport pport st billed quota spd mconn mip exp note; do
         [ -z "$nid" ] && continue
         if [ "$lport" = "$pport" ]; then
             port_s="$lport"
@@ -411,24 +178,27 @@ node_list_table() {
             traf_s="$(format_bytes "$billed")/不限"
         fi
         lim_s="$( [ "$spd" -gt 0 ] && echo "${spd}M" || echo "-" )/$( [ "$mconn" -gt 0 ] && echo "$mconn" || echo "-" )/$( [ "$mip" -gt 0 ] && echo "$mip" || echo "-" )"
-        [ -z "$exp" ] && exp="永久"
-        exp_note="${exp} | ${note}"
 
         printf '%s %s %s %s %s %s %s %s\n' \
-            "$(pad_right "$nid" 6)" \
-            "$(pad_right "$uname" 10)" \
+            "$(pad_right "$nid" 5)" \
             "$(pad_right "$(proto_label "$proto")" 13)" \
-            "$(pad_right "$port_s" 12)" \
+            "$(pad_right "$port_s" 11)" \
             "$(pad_right "$st" 6)" \
             "$(pad_right "$traf_s" 21)" \
-            "$(pad_right "$lim_s" 14)" \
-            "$(pad_right "$exp_note" 24)"
+            "$(pad_right "$lim_s" 13)" \
+            "$(pad_right "$exp" 11)" \
+            "$(pad_right "$note" 20)"
     done <<EOF
 $rows
 EOF
 }
 
-# Interactive node creation wizard
+# Backward-compatible alias for any callers referencing user_list_table
+user_list_table() {
+    node_list_table
+}
+
+# Unified interactive node/tenant creation wizard (single local remark, compact n01 ID, SNI Top-10)
 node_add_interactive() {
     if [ ! -x "$LSB_SINGBOX_BIN" ]; then
         log_err "sing-box 内核尚未安装，请先在「内核与脚本维护」中安装内核。"
@@ -436,16 +206,8 @@ node_add_interactive() {
     fi
 
     un_print_host_port_hint
-
-    local uid=""
-    user_select_or_create || return 1
-    uid="$LSB_SELECTED_UID"
-    if [ -z "$uid" ]; then
-        log_err "归属用户选择异常，请重试。"
-        return 1
-    fi
-
     proto_print_choices
+
     local pchoice="" proto="" opt=""
     printf '\n'
     prompt_input pchoice "请输入协议编号 [1-7]" "1"
@@ -460,9 +222,10 @@ node_add_interactive() {
         *) log_err "无效协议编号。"; return 1 ;;
     esac
 
-    # Protocol-specific optional parameters
+    # Protocol-specific parameters
     if [ "$proto" = "vless-reality" ]; then
-        prompt_input opt "Reality 伪装目标域名 (SNI)" "www.microsoft.com"
+        proto_pick_reality_sni "www.microsoft.com"
+        opt="$LSB_PICKED_SNI"
     elif [ "$proto" = "ss-2022" ]; then
         printf '\n%s请选择 Shadowsocks 加密方式：%s\n' "$C_BOLD" "$C_RESET"
         printf '  1) aes-128-gcm                    %s— 经典 AEAD（老客户端兼容）%s\n' "$C_CYAN" "$C_RESET"
@@ -484,11 +247,12 @@ node_add_interactive() {
         esac
     fi
 
-    # High random port (20000-59999) + optional NAT external port
+    # High random port (20000-59999); public_port defaults equal to listen_port
     local def_port lport pport
     def_port="$(os_pick_high_port)"
     printf '\n%s[端口提示] %s%s\n' "$C_YELLOW" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
-    prompt_input lport "容器监听端口（自动随机高位端口，可直接回车）" "$def_port"
+    printf '%s           （若供应商面板的外网映射端口与监听端口不同，创建后可在「编辑节点」中单独修改外网端口）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input lport "监听端口（自动随机高位端口，直接回车即可）" "$def_port"
     if ! is_valid_port "$lport"; then
         log_err "端口必须在 1-65535 之间。"
         return 1
@@ -497,20 +261,16 @@ node_add_interactive() {
         log_err "端口 ${lport} 已被现有节点占用，请更换。"
         return 1
     fi
+    pport="$lport"
 
-    prompt_input pport "外网 NAT 映射端口（若宿主机面板映射到其他外网端口请填写，一致直接回车）" "$lport"
-    if ! is_valid_port "$pport"; then
-        log_err "外网端口无效。"
-        return 1
-    fi
-
-    # Dual remarks: local-only private note vs public link name
+    # Single local-only private remark + clean public link name
     local local_note="" def_pub pub_name=""
-    prompt_input local_note "仅本机可见备注（仅管理员可见，绝不写入分享链接，可留空）" ""
+    printf '\n'
+    prompt_input local_note "租户 / 节点本机备注（仅管理员本机可见，如 老王-月付10元 / 自用，绝不写入链接）" ""
     def_pub="$(proto_default_prefix "$proto")-${pport}"
-    prompt_input pub_name "对外节点名称（用于分享链接 #名称）" "$def_pub"
+    prompt_input pub_name "对外节点名称（仅用于分享链接 #名称，回车使用默认）" "$def_pub"
 
-    # Quota, billing mode, multiplier, monthly reset (with host quota & remaining budget display!)
+    # Quota, billing mode, multiplier, monthly reset
     local quota_gb="0" quota_bytes=0 bmode_c="1" bmode="both" mult="1.0" def_rday reset_day="0"
     printf '\n'
     un_print_host_quota_hint
@@ -536,7 +296,7 @@ node_add_interactive() {
         fi
     fi
 
-    # Speed limit, connection limit, online IP limit (with intuitive explanations!)
+    # Speed limit, connection limit, online IP limit
     local speed_mbps="0" max_conns="0" max_ips="0"
     printf '\n'
     un_print_host_bw_hint
@@ -560,17 +320,16 @@ node_add_interactive() {
         }
     fi
 
-    # Generate protocol params
+    # Generate protocol params & compact ID (n01, n02, ...)
     local params_json nid now ym snap
     params_json="$(proto_gen_params_json "$proto" "$opt")" || return 1
-    nid="$(db_next_id nodes n_)"
+    nid="$(db_next_id nodes n)"
     now="$(date +%s)"
     ym="$(today_ym)"
 
     snap="$(db_snapshot_create)" || return 1
     if ! db_mutate \
         --arg id "$nid" \
-        --arg uid "$uid" \
         --arg proto "$proto" \
         --argjson lp "$lport" \
         --argjson pp "$pport" \
@@ -589,7 +348,6 @@ node_add_interactive() {
         --argjson params "$params_json" \
         '.nodes += [{
             id: $id,
-            user_id: $uid,
             protocol: $proto,
             listen_port: $lp,
             public_port: $pp,
@@ -628,24 +386,29 @@ node_add_interactive() {
 
     local uri
     uri="$(proto_build_uri "$nid")"
-    printf '\n%s[节点创建成功]%s ID: %s | 协议: %s | 监听端口: %s | 外网端口: %s\n' \
-        "$C_GREEN" "$C_RESET" "$nid" "$(proto_label "$proto")" "$lport" "$pport"
-    [ -n "$local_note" ] && printf '%s仅本机备注: %s（未包含在下方链接中）%s\n' "$C_GRAY" "$local_note" "$C_RESET"
+    printf '\n%s[节点创建成功]%s ID: %s | 协议: %s | 端口: %s | 到期: %s\n' \
+        "$C_GREEN" "$C_RESET" "$nid" "$(proto_label "$proto")" "$lport" "${exp_date:-永久}"
+    [ -n "$local_note" ] && printf '%s仅本机备注: %s（绝不包含在下方链接中）%s\n' "$C_CYAN" "$local_note" "$C_RESET"
     printf '\n%s节点分享链接：%s\n%s\n\n' "$C_BOLD" "$C_RESET" "$uri"
-    printf '%s[端口映射提醒] 外网端口 %s -> 内网端口 %s；%s%s\n' \
-        "$C_YELLOW" "$pport" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
+    printf '%s[端口映射提醒] 端口 %s；%s%s\n' \
+        "$C_YELLOW" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
 }
 
-# Interactive node detail & editing submenu
+# Interactive node/tenant detail & editing submenu
 node_manage_single() {
     node_list_table
-    local nid=""
-    printf '\n'
-    prompt_input nid "请输入要管理的节点 ID（如 n_001，回车返回）" ""
-    [ -z "$nid" ] && return 0
+    local cnt
+    cnt="$(db_get '.nodes | length')"
+    [ "${cnt:-0}" -eq 0 ] && return 0
 
-    if ! jq -e --arg id "$nid" '.nodes[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-        log_err "未找到节点: $nid"
+    local raw_in="" nid=""
+    printf '\n'
+    prompt_input raw_in "请输入要管理的节点 ID（如 n01 或直接输数字 1，回车返回）" ""
+    [ -z "$raw_in" ] && return 0
+
+    nid="$(db_resolve_node_id "$raw_in" 2>/dev/null || true)"
+    if [ -z "$nid" ]; then
+        log_err "未找到节点: $raw_in"
         return 1
     fi
 
@@ -659,7 +422,7 @@ node_manage_single() {
         lport="$(printf '%s' "$nj" | jq -r '.listen_port')"
         pport="$(printf '%s' "$nj" | jq -r '.public_port // .listen_port')"
         pname="$(printf '%s' "$nj" | jq -r '.public_name')"
-        lnote="$(printf '%s' "$nj" | jq -r '.local_note // "-"')"
+        lnote="$(printf '%s' "$nj" | jq -r 'if (.local_note // "") == "" then "-" else .local_note end')"
         enabled="$(printf '%s' "$nj" | jq -r '.enabled')"
         status="$(printf '%s' "$nj" | jq -r '.status // "active"')"
         reason="$(printf '%s' "$nj" | jq -r '.status_reason // ""')"
@@ -675,9 +438,18 @@ node_manage_single() {
         mip="$(printf '%s' "$nj" | jq -r '.max_ips // 0')"
         rday="$(printf '%s' "$nj" | jq -r '.reset_day // 0')"
 
-        printf '\n%s=== 节点详情: %s (%s) ===%s\n' "$C_BOLD" "$nid" "$(proto_label "$proto")" "$C_RESET"
+        printf '\n%s=== 节点 / 租户详情: %s (%s) ===%s\n' "$C_BOLD" "$nid" "$(proto_label "$proto")" "$C_RESET"
         printf '本机备注  : %s  (对外名称: %s)\n' "$lnote" "$pname"
-        printf '端口映射  : 内网 %s -> 外网 %s   状态: %s %s\n' "$lport" "$pport" "$( [ "$enabled" = "true" ] && echo "$status" || echo "手动停用" )" "${reason:+(${reason})}"
+        if [ "$lport" = "$pport" ]; then
+            printf '监听端口  : %s   状态: %s %s\n' "$lport" "$( [ "$enabled" = "true" ] && echo "$status" || echo "手动停用" )" "${reason:+(${reason})}"
+        else
+            printf '端口映射  : 内网 %s -> 外网 %s   状态: %s %s\n' "$lport" "$pport" "$( [ "$enabled" = "true" ] && echo "$status" || echo "手动停用" )" "${reason:+(${reason})}"
+        fi
+        if [ "$proto" = "vless-reality" ]; then
+            printf '伪装域名  : %s\n' "$(printf '%s' "$nj" | jq -r '.params.sni // "-"')"
+        elif [ "$proto" = "ss-2022" ]; then
+            printf '加密方式  : %s\n' "$(printf '%s' "$nj" | jq -r '.params.method // "-"')"
+        fi
         printf '流量详情  : ↑%s / ↓%s | 计费(%s x%s): %s / %s  %s\n' \
             "$(format_bytes "$up")" "$(format_bytes "$down")" \
             "$( [ "$bmode" = "out_only" ] && echo "仅出站" || echo "双向" )" "$mult" \
@@ -690,11 +462,12 @@ node_manage_single() {
             "${exp:-永久}" "$( [ "$rday" -gt 0 ] && echo "每月${rday}日" || echo "关闭" )"
         hr
         printf '  1) 查看分享链接               2) 修改本机备注 / 对外名称\n'
-        printf '  3) 修改监听/外网映射端口      4) 修改流量上限 / 倍率 / 重置日\n'
+        printf '  3) 修改端口 / 外网NAT映射端口  4) 修改流量上限 / 倍率 / 重置日\n'
         printf '  5) 修改速率上限 (Mbps)        6) 修改并发连接数 / 最大在线 IP 数\n'
         printf '  7) 续期 / 修改到期日          8) %s本节点\n' "$( [ "$enabled" = "true" ] && echo "停用" || echo "启用" )"
         printf '  9) 重置已用流量              10) 重置密码 / UUID / 密钥\n'
-        printf ' 11) 查看实时在线客户端 IP     12) 删除本节点\n'
+        printf ' 11) 查看当前实时在线来源 IP    12) 删除本节点\n'
+        [ "$proto" = "vless-reality" ] && printf ' 13) 更换 Reality 伪装域名 (自动测速 Top 10)\n'
         printf '  0) 返回\n'
 
         local act=""
@@ -706,7 +479,7 @@ node_manage_single() {
                 ;;
             2)
                 local new_ln new_pn
-                prompt_input new_ln "新的仅本机可见备注" "$lnote"
+                prompt_input new_ln "新的仅本机可见备注" "$( [ "$lnote" = "-" ] && echo "" || echo "$lnote" )"
                 prompt_input new_pn "新的对外名称（用于分享链接 #名称）" "$pname"
                 db_mutate --arg id "$nid" --arg ln "$new_ln" --arg pn "$new_pn" \
                     '(.nodes[] | select(.id == $id)) |= (.local_note = $ln | .public_name = $pn)'
@@ -715,7 +488,7 @@ node_manage_single() {
             3)
                 local nlp npp
                 prompt_input nlp "新的容器监听端口" "$lport"
-                prompt_input npp "新的外网映射端口" "$pport"
+                prompt_input npp "外网 NAT 映射端口（与监听端口一致直接回车）" "$nlp"
                 if ! is_valid_port "$nlp" || ! is_valid_port "$npp"; then
                     log_err "端口号无效。"
                 elif [ "$nlp" != "$lport" ] && jq -e --argjson p "$nlp" '.nodes[]? | select(.listen_port == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
@@ -809,22 +582,36 @@ node_manage_single() {
                 fi
                 ;;
             11)
-                printf '\n%s--- 节点 %s (端口 %s) 当前活跃来源 IP ---%s\n' "$C_CYAN" "$nid" "$lport" "$C_RESET"
+                printf '\n%s--- 节点 %s (端口 %s) 当前实时活跃来源 IP ---%s\n' "$C_CYAN" "$nid" "$lport" "$C_RESET"
                 local ips
                 ips="$(fw_list_node_online_ips "$nid" "$lport")"
                 if [ -z "$ips" ]; then
-                    printf '  (当前无检测到活跃连接 IP)\n'
+                    printf '  (当前无检测到活跃连接 IP — 请确认客户端正在产生实际网络访问流量)\n'
                 else
                     printf '%s\n' "$ips" | awk '{ printf "  • %s\n", $1 }'
                 fi
                 press_any_key
                 ;;
             12)
-                if confirm_yn "确定删除节点 ${nid} (端口 ${lport}) 吗？" "n"; then
+                if confirm_yn "确定删除节点 ${nid} (端口 ${lport}, 备注: ${lnote}) 吗？" "n"; then
                     db_mutate --arg id "$nid" '.nodes = [.nodes[] | select(.id != $id)]'
                     fw_kill_port_conns "$lport"
                     engine_apply_all && log_ok "节点 ${nid} 已删除。"
                     return 0
+                fi
+                ;;
+            13)
+                if [ "$proto" = "vless-reality" ]; then
+                    local cur_sni
+                    cur_sni="$(printf '%s' "$nj" | jq -r '.params.sni // "www.microsoft.com"')"
+                    proto_pick_reality_sni "$cur_sni"
+                    db_mutate --arg id "$nid" --arg sni "$LSB_PICKED_SNI" \
+                        '(.nodes[] | select(.id == $id)).params.sni = $sni'
+                    engine_apply_all && {
+                        log_ok "已更换 Reality 伪装域名为 ${LSB_PICKED_SNI}，更新后链接："
+                        proto_build_uri "$nid"
+                        press_any_key
+                    }
                 fi
                 ;;
             0) return 0 ;;
@@ -839,25 +626,25 @@ node_show_links_interactive() {
     cnt="$(db_get '.nodes | length')"
     [ "${cnt:-0}" -eq 0 ] && return 0
 
-    local pick=""
+    local pick="" nid=""
     printf '\n'
-    prompt_input pick "输入节点 ID 查看单条链接，或输入 all 导出全部（回车返回）" ""
+    prompt_input pick "输入节点 ID（如 n01 或数字 1）查看单条链接，或输入 all 导出全部（回车返回）" ""
     [ -z "$pick" ] && return 0
 
     printf '\n'
     if [ "$pick" = "all" ] || [ "$pick" = "ALL" ]; then
-        local nid
         for nid in $(db_get '.nodes[]?.id'); do
             local p ln
             p="$(jq -r --arg id "$nid" '.nodes[]? | select(.id == $id) | .protocol' "$LSB_DB_FILE")"
-            ln="$(jq -r --arg id "$nid" '.nodes[]? | select(.id == $id) | .local_note // "-"' "$LSB_DB_FILE")"
-            printf '%s# %s (%s) 本机备注: %s%s\n' "$C_GRAY" "$nid" "$(proto_label "$p")" "$ln" "$C_RESET"
+            ln="$(jq -r --arg id "$nid" '.nodes[]? | select(.id == $id) | if (.local_note // "") == "" then "-" else .local_note end' "$LSB_DB_FILE")"
+            printf '%s# %s (%s) 本机备注: %s%s\n' "$C_CYAN" "$nid" "$(proto_label "$p")" "$ln" "$C_RESET"
             proto_build_uri "$nid"
             printf '\n'
         done
     else
-        if jq -e --arg id "$pick" '.nodes[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-            proto_build_uri "$pick"
+        nid="$(db_resolve_node_id "$pick" 2>/dev/null || true)"
+        if [ -n "$nid" ]; then
+            proto_build_uri "$nid"
         else
             log_err "未找到节点: $pick"
         fi
@@ -871,12 +658,13 @@ node_qr_interactive() {
     cnt="$(db_get '.nodes | length')"
     [ "${cnt:-0}" -eq 0 ] && return 0
 
-    local pick="" uri
+    local pick="" nid="" uri
     printf '\n'
-    prompt_input pick "请输入要生成二维码的节点 ID（回车返回）" ""
+    prompt_input pick "请输入要生成二维码的节点 ID（如 n01 或数字 1，回车返回）" ""
     [ -z "$pick" ] && return 0
 
-    uri="$(proto_build_uri "$pick" 2>/dev/null || true)"
+    nid="$(db_resolve_node_id "$pick" 2>/dev/null || true)"
+    [ -n "$nid" ] && uri="$(proto_build_uri "$nid" 2>/dev/null || true)"
     if [ -z "$uri" ]; then
         log_err "未找到节点: $pick"
         return 1
@@ -891,9 +679,7 @@ dashboard_show_oversell() {
     local sj
     sj="$(db_oversell_stats_json)"
 
-    local utot uen ntot nact ndis nexp nov unlim alloc host_q max_p hbw abw hrday tup tdown tbill
-    utot="$(printf '%s' "$sj" | jq -r '.user_total')"
-    uen="$(printf '%s' "$sj" | jq -r '.user_enabled')"
+    local ntot nact ndis nexp nov unlim alloc host_q max_p hbw abw hrday tup tdown tbill
     ntot="$(printf '%s' "$sj" | jq -r '.node_total')"
     nact="$(printf '%s' "$sj" | jq -r '.node_active')"
     ndis="$(printf '%s' "$sj" | jq -r '.node_disabled')"
@@ -911,8 +697,7 @@ dashboard_show_oversell() {
     tbill="$(printf '%s' "$sj" | jq -r '.total_billed_bytes')"
 
     printf '\n%s=== 合租流量统计与超售分配看板（纯统计参考，不设自动总闸） ===%s\n' "$C_BOLD" "$C_RESET"
-    printf '租户统计    : 启用 %s / 总计 %s 位\n' "$uen" "$utot"
-    printf '节点状态    : 活跃 %s / 共 %s 条 (停用/异常:%s, 其中到期:%s, 超量:%s)\n' "$nact" "$ntot" "$ndis" "$nexp" "$nov"
+    printf '节点/租户数 : 活跃 %s / 共 %s 条 (停用/异常:%s, 其中到期:%s, 超量:%s)\n' "$nact" "$ntot" "$ndis" "$nexp" "$nov"
     if [ "${max_p:-0}" -gt 0 ]; then
         local rem_p=$((max_p - ntot))
         [ "$rem_p" -lt 0 ] && rem_p=0
@@ -942,6 +727,5 @@ dashboard_show_oversell() {
         printf '已分配总配额: %s  (另有 %s 条不限流量节点)\n' "$(format_bytes "$alloc")" "$unlim"
     fi
 
-    printf '\n%s--- 各用户流量与配额分配明细 ---%s\n' "$C_CYAN" "$C_RESET"
-    user_list_table
+    node_list_table
 }

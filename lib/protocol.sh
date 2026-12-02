@@ -54,6 +54,138 @@ proto_default_prefix() {
     esac
 }
 
+# Curated CN-accessible TLS 1.3 + HTTP/2 Reality SNI candidates (avoids GFW-blocked domains)
+LSB_REALITY_SNI_POOL="www.microsoft.com swdist.apple.com itunes.apple.com www.apple.com www.icloud.com www.bing.com www.intel.com www.amd.com www.nvidia.com www.cisco.com www.oracle.com aws.amazon.com www.samsung.com www.dell.com www.adobe.com www.sony.com"
+LSB_PICKED_SNI="www.microsoft.com"
+
+# Probe Reality SNI candidates (TLS 1.3 + H2 + valid cert) and output Top 10 sorted by latency (ms)
+# Output lines: "<ms>\t<domain>"
+proto_probe_reality_snis() {
+    local ram_mb res_tmp dom
+    ram_mb="$(os_detect_ram_mb 2>/dev/null || echo 128)"
+    res_tmp="$(mktemp)" || return 1
+
+    if ! command -v curl >/dev/null 2>&1 || ! (curl --help tls 2>/dev/null || curl --help 2>/dev/null) | grep -q -- '--tlsv1.3'; then
+        # Fallback if curl or --tlsv1.3 unavailable
+        local n=0
+        for dom in $LSB_REALITY_SNI_POOL; do
+            n=$((n + 1))
+            printf '0\t%s\n' "$dom"
+            [ "$n" -ge 10 ] && break
+        done
+        rm -f "$res_tmp"
+        return 0
+    fi
+
+    local batch=0 max_batch=1
+    [ "$ram_mb" -gt 96 ] && max_batch=4
+
+    for dom in $LSB_REALITY_SNI_POOL; do
+        if [ "$max_batch" -gt 1 ]; then
+            (
+                out="$(curl -sS -o /dev/null --tlsv1.3 --http2 -I --connect-timeout 2 --max-time 3 \
+                    -w '%{http_code} %{ssl_verify_result} %{time_appconnect}' "https://${dom}" 2>/dev/null || true)"
+                printf '%s %s\n' "$dom" "$out" | awk '
+                    NF>=4 && ($2+0)>=200 && ($2+0)<500 && ($3+0)==0 && ($4+0)>0 {
+                        printf "%d\t%s\n", ($4 * 1000) + 0.5, $1
+                    }
+                ' >> "$res_tmp"
+            ) &
+            batch=$((batch + 1))
+            if [ "$batch" -ge "$max_batch" ]; then
+                wait
+                batch=0
+            fi
+        else
+            local out
+            out="$(curl -sS -o /dev/null --tlsv1.3 --http2 -I --connect-timeout 2 --max-time 3 \
+                -w '%{http_code} %{ssl_verify_result} %{time_appconnect}' "https://${dom}" 2>/dev/null || true)"
+            printf '%s %s\n' "$dom" "$out" | awk '
+                NF>=4 && ($2+0)>=200 && ($2+0)<500 && ($3+0)==0 && ($4+0)>0 {
+                    printf "%d\t%s\n", ($4 * 1000) + 0.5, $1
+                }
+            ' >> "$res_tmp"
+        fi
+    done
+    [ "$max_batch" -gt 1 ] && wait
+
+    if [ -s "$res_tmp" ]; then
+        sort -n "$res_tmp" | head -n 10
+    else
+        local n=0
+        for dom in $LSB_REALITY_SNI_POOL; do
+            n=$((n + 1))
+            printf '0\t%s\n' "$dom"
+            [ "$n" -ge 10 ] && break
+        done
+    fi
+    rm -f "$res_tmp"
+}
+
+# Interactive Reality SNI picker with Top-10 CN-accessible auto-detection
+proto_pick_reality_sni() {
+    local cur_sni="${1:-www.microsoft.com}"
+    LSB_PICKED_SNI="$cur_sni"
+
+    printf '\n%sReality 伪装目标域名 (SNI) 选择：%s\n' "$C_BOLD" "$C_RESET"
+    printf '  %s1)%s 自动检测并推荐 Top 10 最低延迟域名 %s— 仅测中国大陆可正常访问的 TLS 1.3+H2 大站（约 3~5 秒）%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s2)%s 直接使用默认域名 (%s)\n' "$C_GREEN" "$C_RESET" "$cur_sni"
+    printf '  %s3)%s 手动输入自定义域名\n' "$C_GREEN" "$C_RESET"
+
+    local mode=""
+    prompt_input mode "请选择 [1-3]" "1"
+    case "$mode" in
+        2)
+            LSB_PICKED_SNI="$cur_sni"
+            return 0
+            ;;
+        3)
+            local custom=""
+            prompt_input custom "请输入自定义伪装域名（需支持 TLS 1.3 且中国大陆可访问）" "$cur_sni"
+            [ -n "$custom" ] && LSB_PICKED_SNI="$custom"
+            return 0
+            ;;
+        *)
+            log_info "正在检测中国大陆可访问的 TLS 1.3 + HTTP/2 候选域名，请稍候..."
+            local list_txt idx=0 ms dom
+            list_txt="$(proto_probe_reality_snis)"
+            printf '\n%s=== Top 10 最优 Reality 伪装域名（CN 可访问）===%s\n' "$C_BOLD" "$C_RESET"
+            while IFS='	' read -r ms dom; do
+                [ -z "$dom" ] && continue
+                idx=$((idx + 1))
+                if [ "${ms:-0}" -gt 0 ]; then
+                    printf '  %s%2d)%s %-22s %s(%s ms)%s\n' "$C_GREEN" "$idx" "$C_RESET" "$dom" "$C_CYAN" "$ms" "$C_RESET"
+                else
+                    printf '  %s%2d)%s %-22s %s(预设推荐)%s\n' "$C_GREEN" "$idx" "$C_RESET" "$dom" "$C_CYAN" "$C_RESET"
+                fi
+            done <<EOF
+$list_txt
+EOF
+            printf '  %s M)%s 手动输入自定义域名\n' "$C_YELLOW" "$C_RESET"
+
+            local pick=""
+            prompt_input pick "请选择编号 [1-${idx}] 或输入 M 手动输入" "1"
+            case "$pick" in
+                m|M)
+                    local custom=""
+                    prompt_input custom "请输入自定义伪装域名" "$cur_sni"
+                    [ -n "$custom" ] && LSB_PICKED_SNI="$custom"
+                    ;;
+                *)
+                    if is_uint "$pick" && [ "$pick" -ge 1 ] && [ "$pick" -le "$idx" ]; then
+                        LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | sed -n "${pick}p" | awk -F'\t' '{print $2}')"
+                    else
+                        LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | head -n 1 | awk -F'\t' '{print $2}')"
+                    fi
+                    [ -z "$LSB_PICKED_SNI" ] && LSB_PICKED_SNI="$cur_sni"
+                    ;;
+            esac
+            log_ok "已选择 Reality 伪装域名: ${LSB_PICKED_SNI}"
+            return 0
+            ;;
+    esac
+}
+
 # Generate a base64 random key of N bytes (uses sing-box if available, else /dev/urandom)
 proto_gen_b64_key() {
     local nbytes="${1:-16}"

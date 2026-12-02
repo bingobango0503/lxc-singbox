@@ -174,10 +174,9 @@ EXISTING_DB=0
 db_init
 
 if [ "$EXISTING_DB" -eq 1 ]; then
-    OLD_USERS="$(db_get '.users | length' 2>/dev/null || echo 0)"
     OLD_NODES="$(db_get '.nodes | length' 2>/dev/null || echo 0)"
-    if [ "${OLD_USERS:-0}" -gt 0 ] || [ "${OLD_NODES:-0}" -gt 0 ]; then
-        log_warn "检测到本机已有历史数据（${OLD_USERS} 位用户，${OLD_NODES} 条节点），重跑安装脚本已自动保留原配置；如需彻底清空请进 lsb -> 7 -> 9 卸载。"
+    if [ "${OLD_NODES:-0}" -gt 0 ]; then
+        log_warn "检测到本机已有历史节点数据（共 ${OLD_NODES} 条节点），重跑安装脚本已自动保留原配置；如需彻底清空请进 lsb -> 6 -> 9 彻底卸载。"
     fi
 fi
 
@@ -212,6 +211,6 @@ printf '  • 快捷管理命令  : %slsb%s\n' "$C_GREEN" "$C_RESET"
 printf '  • 内核版本      : sing-box %s\n' "$(engine_current_version 2>/dev/null || echo "未知")"
 printf '  • 探测公网地址  : IPv4=%s  IPv6=%s\n' "${PUB_V4:-无}" "${PUB_V6:-无}"
 printf '  • 防火墙能力    : %s\n' "$(fw_cap_summary)"
-printf '  • 卸载提示      : 进入 lsb -> 7. 内核与脚本维护 -> 9. 彻底卸载（含自动安装依赖二次确认清理）\n'
+printf '  • 卸载提示      : 进入 lsb -> 6. 内核与脚本维护 -> 9. 彻底卸载（含自动安装依赖二次确认清理）\n'
 printf '%s====================================================================%s\n\n' "$C_GREEN" "$C_RESET"
 printf '现在可直接输入 %slsb%s 呼出交互管理菜单！\n' "$C_CYAN" "$C_RESET"

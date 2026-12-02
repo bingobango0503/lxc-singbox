@@ -64,7 +64,7 @@ menu_first_run_wizard() {
     else
         printf '%s  欢迎使用 lxc-singbox！首次启动本机配置向导%s\n' "$C_BOLD" "$C_RESET"
         printf '  按步骤设置本机情况后，创建节点时将自动显示剩余流量、端口映射数与默认重置日。\n'
-        printf '  （所有项目均可直接回车使用默认值，后续随时可在「5. 系统与网络设置」修改）\n'
+        printf '  （所有项目均可直接回车使用默认值，后续随时可在「4. 系统与网络设置」修改）\n'
     fi
     hr
 
@@ -127,7 +127,7 @@ menu_first_run_wizard() {
     [ "$cur_cn" = "off" ] && [ "$is_rerun" = "1" ] && cn_def="n"
     if confirm_yn "是否立即开启「屏蔽中国 IP 直连 (黑名单)」纯落地防护？" "$cn_def"; then
         if [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
-            fw_update_cn_lists || log_warn "拉取 CN IP 列表失败，可稍后在「4. 纯落地防直连」中重试。"
+            fw_update_cn_lists || log_warn "拉取 CN IP 列表失败，可稍后在「3. 纯落地防直连」中重试。"
         fi
         if [ -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
             db_mutate '.security.cn_block_mode = "blacklist"'
@@ -167,12 +167,12 @@ menu_first_run_wizard() {
     press_any_key
 }
 
-# Submenu 1: Node Management
+# Submenu 1: Unified Node / Tenant Management
 menu_nodes() {
     while true; do
-        printf '\n%s=== 1. 节点管理 ===%s\n' "$C_BOLD" "$C_RESET"
-        printf '  1) 新增节点（支持 7 大主流协议，附特点说明）\n'
-        printf '  2) 节点列表与详情编辑（备注/限额/限速/连接数/到期/重置/删除）\n'
+        printf '\n%s=== 1. 节点 / 租户管理 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '  1) 新增节点（7 大主流协议 + Reality 自动测速选 Top 10 域名）\n'
+        printf '  2) 节点 / 租户列表与编辑（备注/限额/限速/连接数/IP/到期/重置/删除）\n'
         printf '  3) 查看 / 导出节点分享链接\n'
         printf '  4) 生成节点二维码（按需单独生成）\n'
         printf '  0) 返回主菜单\n'
@@ -188,33 +188,14 @@ menu_nodes() {
     done
 }
 
-# Submenu 2: User Management
-menu_users() {
-    while true; do
-        printf '\n%s=== 2. 用户管理 ===%s\n' "$C_BOLD" "$C_RESET"
-        printf '  1) 查看用户列表与流量汇总\n'
-        printf '  2) 新增租户用户\n'
-        printf '  3) 管理指定用户（改备注/启停/导出全部链接/清零流量/删除）\n'
-        printf '  0) 返回主菜单\n'
-        local ch=""
-        prompt_input ch "请选择" "0"
-        case "$ch" in
-            1) user_list_table; press_any_key ;;
-            2) user_create_interactive; press_any_key ;;
-            3) user_manage_single ;;
-            0) return 0 ;;
-        esac
-    done
-}
-
-# Submenu 3: Traffic & Oversell Dashboard
+# Submenu 2: Traffic & Oversell Dashboard
 menu_dashboard() {
     while true; do
-        printf '\n%s=== 3. 流量统计与超售看板 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '\n%s=== 2. 流量统计与超售看板 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '  1) 查看超售分配与流量总览看板\n'
         printf '  2) 立即同步内核实时流量 & 检查到期/配额\n'
         printf '  3) 设置本机月套餐参考总额 GB（仅用于计算超售率，不熔断）\n'
-        printf '  4) 查看各节点当前在线客户端 IP\n'
+        printf '  4) 查看各节点当前实时在线来源 IP\n'
         printf '  0) 返回主菜单\n'
         local ch=""
         prompt_input ch "请选择" "0"
@@ -283,7 +264,7 @@ menu_security() {
         ssh_ports="$(db_get '(.security.ssh_ports // [22]) | map(tostring) | join(", ")')"
         cn_ts="$(db_get '.security.cn_updated_at // 0')"
 
-        printf '\n%s=== 4. 纯落地防直连与安全防护 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '\n%s=== 3. 纯落地防直连与安全防护 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '当前入站模式 : %s   (白名单数量: %s, SSH 放行端口: %s)\n' "$cn_mode" "$wl_cnt" "$ssh_ports"
         printf '防火墙后端   : %s\n' "$(fw_cap_summary)"
         printf '出站防滥用   : 禁内网SSRF=%s | 禁SMTP发信=%s | 禁回国出站=%s\n' "$blk_priv" "$blk_smtp" "$blk_cn_out"
@@ -396,7 +377,7 @@ menu_system() {
         ost="$(db_get '.meta.outbound_strategy // "auto"')"
         lvl="$(db_get '.meta.log_level // "error"')"
 
-        printf '\n%s=== 5. 系统与网络设置 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '\n%s=== 4. 系统与网络设置 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '自定义对外地址/DDNS: %s  (探测 IPv4: %s | IPv6: %s)\n' "${pub_h:-未设置}" "${v4:-无}" "${v6:-无}"
         printf '出站 IP 策略       : %s   日志级别: %s\n' "$ost" "$lvl"
         hr
@@ -472,7 +453,7 @@ menu_system() {
 # Submenu 6: Backup & Migration
 menu_backup() {
     while true; do
-        printf '\n%s=== 6. 备份与换鸡迁移 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '\n%s=== 5. 备份与换鸡迁移 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '  1) 立即创建完整备份（含用户、节点、本机备注、流量快照、证书）\n'
         printf '  2) 从备份文件恢复 / 迁移到新机器\n'
         printf '  3) 查看本地备份列表\n'
@@ -621,7 +602,7 @@ lsb_full_uninstall() {
 # Submenu 7: Kernel & Script Maintenance
 menu_maintenance() {
     while true; do
-        printf '\n%s=== 7. 内核与脚本维护 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '\n%s=== 6. 内核与脚本维护 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '  1) 查看内核运行状态、内存占用、监听端口与日志\n'
         printf '  2) 重启 sing-box 内核\n'
         printf '  3) 启动 sing-box 内核\n'
@@ -667,28 +648,26 @@ menu_main() {
 
     while true; do
         menu_header
-        printf '  %s1)%s 节点管理            %s— 新增 7 种主流协议 / 编辑限额 / 导出链接 / 二维码%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s2)%s 用户管理            %s— 租户列表 / 隐私备注 / 启停联动 / 批量导出链接%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s3)%s 流量与超售看板      %s— 实时流量统计 / 超售分配占比 / 在线客户端 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s4)%s 纯落地防直连与安全  %s— 屏蔽中国 IP 直连 / 中转白名单 / 出站防滥用%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s5)%s 系统与网络设置      %s— 本机向导 / 公网 IP / 出站策略 / 日志 / LXC 优化%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s6)%s 备份与换鸡迁移      %s— 一键打包备份 / 异机恢复无缝续命%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s7)%s 内核与脚本维护      %s— 状态 / 重启 / 更新 / 卸载内核 / 彻底卸载%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s1)%s 节点 / 租户管理     %s— 新增 7 大协议 / 列表与到期 / 编辑限额 / 链接与二维码%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s2)%s 流量与超售看板      %s— 实时流量统计 / 超售分配占比 / 实时在线来源 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s3)%s 纯落地防直连与安全  %s— 屏蔽中国 IP 直连 / 中转白名单 / 出站防滥用%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s4)%s 系统与网络设置      %s— 本机向导 / 公网 IP / 出站策略 / 日志 / LXC 优化%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s5)%s 备份与换鸡迁移      %s— 一键打包备份 / 异机恢复无缝续命%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s6)%s 内核与脚本维护      %s— 状态 / 重启 / 更新 / 卸载内核 / 彻底卸载%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s0)%s 退出菜单\n' "$C_YELLOW" "$C_RESET"
         hr
 
         local ch=""
-        prompt_input ch "请输入菜单编号 [0-7]" "0"
+        prompt_input ch "请输入菜单编号 [0-6]" "0"
         case "$ch" in
             1) menu_nodes ;;
-            2) menu_users ;;
-            3) menu_dashboard ;;
-            4) menu_security ;;
-            5) menu_system ;;
-            6) menu_backup ;;
-            7) menu_maintenance ;;
+            2) menu_dashboard ;;
+            3) menu_security ;;
+            4) menu_system ;;
+            5) menu_backup ;;
+            6) menu_maintenance ;;
             0) printf '已退出，随时输入 lsb 再次打开管理菜单。\n'; exit 0 ;;
-            *) log_warn "无效选项，请输入 0-7。" ;;
+            *) log_warn "无效选项，请输入 0-6。" ;;
         esac
     done
 }

@@ -286,12 +286,11 @@ fw_render_nft_ruleset() {
         printf '    }\n'
     fi
 
-    # Emit per-node named counters, quotas, and dynamic IP sets
+    # Emit per-node named counters, quotas, and dynamic IP tracking/limiting sets
     local node_lines
     node_lines="$(jq -r '
-        (.users | map({(.id): (.enabled == true)}) | add // {}) as $umap |
         .nodes[]? |
-        ((.enabled == true) and ((.status // "active") == "active") and ($umap[.user_id] // false)) as $active |
+        ((.enabled == true) and ((.status // "active") == "active")) as $active |
         ((if (.billing_mode // "both") == "out_only" then (.used_down_bytes // 0)
           else ((.used_up_bytes // 0) + (.used_down_bytes // 0)) end) * (.rate_multiplier // 1.0)) as $billed |
         (if (.quota_bytes // 0) > 0 then
@@ -324,9 +323,15 @@ fw_render_nft_ruleset() {
                 printf '    quota q_%s { over %s bytes }\n' "$nid" "$rem_raw"
             fi
         fi
-        if [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
-            printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
-            printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
+        if [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$active" = "1" ]; then
+            if [ "$mips" -gt 0 ]; then
+                printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
+                printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
+            else
+                # Lightweight observation set so live TCP & UDP client IPs are always visible even when max_ips=0
+                printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 120s; size 64; }\n' "$nid"
+                printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 120s; size 64; }\n' "$nid"
+            fi
         fi
     done <<EOF
 $node_lines
@@ -349,21 +354,27 @@ EOF
         printf '    }\n'
     fi
 
-    # Per-node real-time 0ms IP slot helper chains (strictly isolated per node!)
+    # Per-node real-time IP tracking / 0ms slot-limiting helper chains (strictly isolated per node!)
     while IFS='	' read -r nid proto port active rem_raw bmode speed mconns mips; do
         [ -z "$nid" ] && continue
-        if [ "$active" = "1" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
+        if [ "$active" = "1" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
             printf '\n    chain ipchk_%s {\n' "$nid"
-            [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
-            [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
-            printf '        meta l4proto tcp ct state new update @ips4_%s { ip saddr timeout 10s }\n' "$nid"
-            printf '        meta l4proto tcp ct state established,related update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
-            printf '        meta l4proto udp update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
-            printf '        ip saddr != @ips4_%s drop\n' "$nid"
-            printf '        meta l4proto tcp ct state new update @ips6_%s { ip6 saddr timeout 10s }\n' "$nid"
-            printf '        meta l4proto tcp ct state established,related update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
-            printf '        meta l4proto udp update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
-            printf '        ip6 saddr != @ips6_%s drop\n' "$nid"
+            if [ "$mips" -gt 0 ]; then
+                [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
+                [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
+                printf '        meta l4proto tcp ct state new update @ips4_%s { ip saddr timeout 10s }\n' "$nid"
+                printf '        meta l4proto tcp ct state established,related update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
+                printf '        meta l4proto udp update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
+                printf '        ip saddr != @ips4_%s drop\n' "$nid"
+                printf '        meta l4proto tcp ct state new update @ips6_%s { ip6 saddr timeout 10s }\n' "$nid"
+                printf '        meta l4proto tcp ct state established,related update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
+                printf '        meta l4proto udp update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
+                printf '        ip6 saddr != @ips6_%s drop\n' "$nid"
+            else
+                # Observation-only mode (no drop): records active source IPs for live monitoring
+                printf '        update @ips4_%s { ip saddr timeout 120s }\n' "$nid"
+                printf '        update @ips6_%s { ip6 saddr timeout 120s }\n' "$nid"
+            fi
             printf '    }\n'
         fi
     done <<EOF
@@ -396,8 +407,8 @@ EOF
                 printf '        %s dport %s jump cn_check\n' "$p4" "$port"
             fi
 
-            # Real-time 0ms per-node unique source IP slot limit
-            if [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
+            # Per-node IP tracking / 0ms slot limiting
+            if [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
                 printf '        %s dport %s jump ipchk_%s\n' "$p4" "$port" "$nid"
             fi
 
@@ -503,10 +514,9 @@ fw_apply_iptables() {
 
     local node_lines nid proto port active
     node_lines="$(jq -r '
-        (.users | map({(.id): (.enabled == true)}) | add // {}) as $umap |
         .nodes[]? |
         [ .id, .protocol, (.listen_port|tostring),
-          (if (.enabled == true and (.status // "active") == "active" and ($umap[.user_id] // false)) then "1" else "0" end)
+          (if (.enabled == true and (.status // "active") == "active") then "1" else "0" end)
         ] | join("\t")
     ' "$LSB_DB_FILE")"
 
@@ -571,28 +581,67 @@ fw_apply() {
     return 0
 }
 
-# List distinct online source IPs for a given node (combines nft dynamic set + live ss sockets)
+# List distinct online source IPs for a given node (nftables dynamic sets + live ss + /proc/net/tcp* fallback)
 fw_list_node_online_ips() {
     local nid="$1"
     local port="$2"
     fw_probe_caps 0
 
     {
+        # 1. Kernel nftables dynamic IP sets (works for BOTH TCP and UDP protocols!)
         if [ "$FW_BACKEND" = "nftables" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
-            nft -j list set inet "$LSB_NFT_TABLE" "ips4_${nid}" 2>/dev/null \
-                | jq -r '.nftables[]?.set.elem[]? | if type == "object" then .elem.val else . end' 2>/dev/null || true
-            nft -j list set inet "$LSB_NFT_TABLE" "ips6_${nid}" 2>/dev/null \
-                | jq -r '.nftables[]?.set.elem[]? | if type == "object" then .elem.val else . end' 2>/dev/null || true
+            local sname raw_j
+            for sname in "ips4_${nid}" "ips6_${nid}"; do
+                raw_j="$(nft -j list set inet "$LSB_NFT_TABLE" "$sname" 2>/dev/null || true)"
+                if [ -n "$raw_j" ]; then
+                    printf '%s' "$raw_j" | jq -r '
+                        .nftables[]? | select(.set != null) | .set.elem[]? |
+                        if type == "object" then (.elem.val // .val // empty)
+                        elif type == "string" then .
+                        else empty end
+                    ' 2>/dev/null || true
+                fi
+            done
         fi
+
+        # 2. Live established TCP sockets via ss (NOTE: `state established` omits State col -> Peer is $4!)
         if command -v ss >/dev/null 2>&1 && [ -n "$port" ]; then
             ss -Hnt state established "( sport = :${port} )" 2>/dev/null \
                 | awk '{
-                    peer = $5
+                    peer = $4
                     sub(/:[^:]+$/, "", peer)
                     gsub(/^\[|\]$/, "", peer)
                     sub(/^::ffff:/, "", peer)
                     if (peer != "" && peer != "127.0.0.1" && peer != "::1") print peer
                 }' 2>/dev/null || true
+        elif [ -n "$port" ]; then
+            # 3. Pure /proc/net/tcp & tcp6 fallback when ss is not installed (bare Alpine)
+            local hex_port
+            hex_port="$(printf '%04X' "$port")"
+            if [ -r /proc/net/tcp ]; then
+                awk -v hp="$hex_port" '
+                function h2d(s,   i, n, c, d) {
+                    n = 0; s = toupper(s)
+                    for (i = 1; i <= length(s); i++) {
+                        c = substr(s, i, 1)
+                        d = index("0123456789ABCDEF", c) - 1
+                        if (d < 0) d = 0
+                        n = n * 16 + d
+                    }
+                    return n
+                }
+                NR>1 && $4=="01" {
+                    split($2, l, ":")
+                    if (toupper(l[2]) == hp) {
+                        split($3, r, ":")
+                        h = r[1]
+                        ip = sprintf("%d.%d.%d.%d",
+                            h2d(substr(h,7,2)), h2d(substr(h,5,2)),
+                            h2d(substr(h,3,2)), h2d(substr(h,1,2)))
+                        if (ip != "127.0.0.1" && ip != "0.0.0.0") print ip
+                    }
+                }' /proc/net/tcp 2>/dev/null || true
+            fi
         fi
     } | awk 'NF' | sort -u
 }

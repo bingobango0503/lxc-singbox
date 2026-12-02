@@ -120,14 +120,19 @@ printf 'x\n' > "${TEST_ROOT}/tar_bad/ok.txt"
 tar -czf "${TEST_ROOT}/good.tar.gz" -C "${TEST_ROOT}/tar_bad" ok.txt
 safe_tar_extract "${TEST_ROOT}/good.tar.gz" "${TEST_ROOT}/tar_out" && ok "safe_tar_extract extracts valid tar.gz" || fail "safe_tar_extract valid"
 
-printf '\n=== [3/7] Database, All 7 Protocols, & Real sing-box v1.14 Check ===\n'
+printf '\n=== [3/7] Database, All 7 Protocols, Compact IDs (n01), & Real sing-box v1.14 Check ===\n'
 os_detect
 db_init
 db_mutate '.meta.ipv4 = "203.0.113.10" | .meta.ipv6 = "2001:db8::10" | .meta.host_monthly_quota_gb = 500'
 
-uid1="$(db_next_id users u_)"
-assert_eq "$uid1" "u_001" "db_next_id users -> u_001"
-db_mutate --arg id "$uid1" '.users += [{id:$id, name:"tenant_alpha", local_note:"绝密备注-老王月付15元", enabled:true, created_at:1700000000}]'
+first_nid="$(db_next_id nodes n)"
+assert_eq "$first_nid" "n01" "db_next_id nodes -> compact n01"
+
+# Verify CN-accessible Reality SNI candidate probe returns 10 entries with zero GFW-blocked domains
+sni_list="$(proto_probe_reality_snis)"
+sni_cnt="$(printf '%s\n' "$sni_list" | wc -l | tr -d ' ')"
+assert_eq "$sni_cnt" "10" "proto_probe_reality_snis returns Top 10 candidates"
+assert_not_contains "$sni_list" "google.com" "Reality SNI pool excludes GFW-blocked google.com"
 
 if [ -x "$LSB_SINGBOX_BIN" ]; then
     engine_ensure_self_cert && ok "sing-box generate tls-keypair creates self.cer/self.key" || fail "self-signed cert generation"
@@ -135,15 +140,14 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     # Empty inbounds check first
     engine_render_config && ok "sing-box check passes with empty inbounds []" || fail "sing-box check empty inbounds"
 
-    # Add all 7 protocols!
+    # Add all 7 protocols using compact IDs n01..n07!
     port=30001
     for proto in vless-reality ss-2022 hysteria2 tuic anytls trojan socks5; do
-        nid="$(db_next_id nodes n_)"
+        nid="$(db_next_id nodes n)"
         pjson="$(proto_gen_params_json "$proto")" || { fail "proto_gen_params_json $proto"; continue; }
         pub_port=$((port + 10000))
         db_mutate \
             --arg id "$nid" \
-            --arg uid "$uid1" \
             --arg proto "$proto" \
             --argjson lp "$port" \
             --argjson pp "$pub_port" \
@@ -151,7 +155,7 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
             --arg lnote "绝密客户备注-${proto}" \
             --argjson params "$pjson" \
             '.nodes += [{
-                id:$id, user_id:$uid, protocol:$proto,
+                id:$id, protocol:$proto,
                 listen_port:$lp, public_port:$pp,
                 public_name:$pname, local_note:$lnote,
                 enabled:true, status:"active", status_reason:"",
@@ -165,6 +169,9 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
         port=$((port + 1))
     done
 
+    assert_eq "$(db_resolve_node_id "1")" "n01" "db_resolve_node_id resolves shorthand '1' -> n01"
+    assert_eq "$(db_resolve_node_id "n07")" "n07" "db_resolve_node_id resolves 'n07' -> n07"
+
     # Validate ALL 7 protocols simultaneously with real sing-box check!
     engine_render_config && ok "sing-box check passes with ALL 7 protocols combined!" || fail "sing-box check all 7 protocols"
 
@@ -176,41 +183,39 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     printf '\n=== [4/7] Share URI Generation & Local-Remark Privacy Isolation ===\n'
     idx=1
     for expected_prefix in "vless://" "ss://" "hysteria2://" "tuic://" "anytls://" "trojan://" "socks://"; do
-        nid="$(printf 'n_%03d' "$idx")"
+        nid="$(printf 'n%02d' "$idx")"
         uri="$(proto_build_uri "$nid")"
         assert_contains "$uri" "$expected_prefix" "URI ${nid} starts with ${expected_prefix}"
         assert_contains "$uri" ":$((40000 + idx))" "URI ${nid} uses NAT public_port ($((40000 + idx)))"
         assert_not_contains "$uri" "绝密客户备注" "URI ${nid} NEVER leaks local_note"
-        assert_not_contains "$uri" "老王" "URI ${nid} NEVER leaks user local_note"
         idx=$((idx + 1))
     done
 
     # Test IPv6 bracket formatting in URI
-    uri_v6="$(proto_build_uri "n_001" "2001:db8::10")"
+    uri_v6="$(proto_build_uri "n01" "2001:db8::10")"
     assert_contains "$uri_v6" "@[2001:db8::10]:40001" "IPv6 host properly wrapped in brackets"
 
-    # Test classic AEAD Shadowsocks (aes-256-gcm) + SS-2022 256-bit (default) + orphan repair + UI tables
+    # Test classic AEAD Shadowsocks (aes-256-gcm) + SS-2022 256-bit (default) + UI tables
     ss_aead="$(proto_gen_params_json "ss-2022" "aes-256-gcm")"
     assert_contains "$ss_aead" "aes-256-gcm" "SS classic AEAD aes-256-gcm generated"
     ss_256="$(proto_gen_params_json "ss-2022" "2022-blake3-aes-256-gcm")"
     assert_contains "$ss_256" "2022-blake3-aes-256-gcm" "SS-2022 256-bit generated"
-    db_mutate --argjson p "$ss_aead" '.nodes += [{id:"n_008", user_id:"", protocol:"ss-2022", listen_port:30099, public_port:30099, public_name:"SS-AEAD", local_note:"orphan", enabled:true, status:"active", status_reason:"", created_at:1, expire_date:"", reset_day:0, last_reset_ym:"2026-12", quota_bytes:0, billing_mode:"both", rate_multiplier:1.0, used_up_bytes:0, used_down_bytes:0, last_kernel_up:0, last_kernel_down:0, speed_limit_mbps:0, max_conns:0, max_ips:0, params:$p}]'
-    db_repair_orphan_nodes && ok "db_repair_orphan_nodes auto-repairs empty user_id" || fail "db_repair_orphan_nodes"
-    assert_eq "$(db_get '.nodes[] | select(.id == "n_008") | .user_id')" "u_001" "Orphan node user_id repaired to u_001"
+    db_mutate --argjson p "$ss_aead" '.nodes += [{id:"n08", protocol:"ss-2022", listen_port:30099, public_port:30099, public_name:"SS-AEAD", local_note:"经典AEAD", enabled:true, status:"active", status_reason:"", created_at:1, expire_date:"", reset_day:0, last_reset_ym:"2026-12", quota_bytes:0, billing_mode:"both", rate_multiplier:1.0, used_up_bytes:0, used_down_bytes:0, last_kernel_up:0, last_kernel_down:0, speed_limit_mbps:0, max_conns:0, max_ips:0, params:$p}]'
     engine_render_config && ok "sing-box check passes with classic AEAD + SS-2022 256-bit" || fail "sing-box check with AEAD SS"
-    uri_aead="$(proto_build_uri "n_008")"
+    uri_aead="$(proto_build_uri "n08")"
     assert_contains "$uri_aead" "ss://" "Classic AEAD SS URI generated cleanly"
     assert_not_contains "$uri_aead" "aes-256-gcm%3A" "Classic AEAD SS URI uses base64url, not SIP022 URL-encoding"
-    db_mutate '.nodes = [.nodes[] | select(.id != "n_008")]'
-    user_list_table >/dev/null && ok "user_list_table renders with 0 awk errors" || fail "user_list_table error"
-    node_list_table >/dev/null && ok "node_list_table renders with 0 awk errors" || fail "node_list_table error"
+    tbl_out="$(node_list_table)"
+    assert_contains "$tbl_out" "到期日" "node_list_table has dedicated Expiry Date column"
+    assert_contains "$tbl_out" "2099-12-31" "node_list_table displays expiry date"
+    assert_contains "$tbl_out" "永久" "node_list_table displays 永久 for non-expiring node"
     dashboard_show_oversell >/dev/null && ok "dashboard_show_oversell renders cleanly" || fail "dashboard_show_oversell error"
     un_print_host_quota_hint >/dev/null && ok "un_print_host_quota_hint renders cleanly" || fail "un_print_host_quota_hint error"
 else
     fail "TEST_SINGBOX_BIN not provided/executable; skipping live sing-box check"
 fi
 
-printf '\n=== [5/7] nftables Ruleset Rendering (CN Block, Whitelist, Quotas, Limits) ===\n'
+printf '\n=== [5/7] nftables Ruleset Rendering (CN Block, Whitelist, Quotas, Limits, Observation) ===\n'
 CAP_NFT_BASE=1; CAP_NFT_COUNTER=1; CAP_NFT_QUOTA=1; CAP_NFT_LIMIT=1
 CAP_NFT_CT_COUNT=1; CAP_NFT_DYN_SET=1; CAP_NFT_SKUID=1
 FW_BACKEND="nftables"
@@ -219,8 +224,8 @@ mkdir -p "$LSB_GEO_DIR"
 printf '1.0.1.0/24\n114.114.114.0/24\n' > "${LSB_GEO_DIR}/cn_v4.txt"
 printf '2400:3200::/32\n' > "${LSB_GEO_DIR}/cn_v6.txt"
 db_mutate '.security.cn_block_mode = "blacklist" | .security.whitelist_ips = ["8.8.8.8", "2606:4700::1"] | .security.ssh_ports = [22, 2222]'
-# Make n_002 out_only billing and n_007 disabled to verify both branches
-db_mutate '(.nodes[] | select(.id == "n_002")).billing_mode = "out_only" | (.nodes[] | select(.id == "n_007")).enabled = false'
+# Make n02 out_only billing and n07 disabled; n08 has max_ips=0 (observation-only tracking!)
+db_mutate '(.nodes[] | select(.id == "n02")).billing_mode = "out_only" | (.nodes[] | select(.id == "n07")).enabled = false'
 
 nft_out="$(fw_render_nft_ruleset)"
 assert_not_contains "$nft_out" "flush ruleset" "nftables NEVER flushes host ruleset"
@@ -231,18 +236,22 @@ assert_contains "$nft_out" "ip saddr @whitelist_v4 return" "cn_check honors IPv4
 assert_contains "$nft_out" "ip saddr @cn_v4 drop" "cn_check blocks CN IPv4"
 assert_contains "$nft_out" "ip6 saddr @cn_v6 drop" "cn_check blocks CN IPv6"
 assert_contains "$nft_out" "tcp dport 30001 jump cn_check" "proxy port jumps to cn_check"
-assert_contains "$nft_out" "counter name \"cnt_n_001_in\"" "nftables emits per-node input counter"
-assert_contains "$nft_out" "quota name \"q_n_001\" drop" "nftables emits per-node hard quota"
+assert_contains "$nft_out" "counter name \"cnt_n01_in\"" "nftables emits per-node input counter"
+assert_contains "$nft_out" "quota name \"q_n01\" drop" "nftables emits per-node hard quota"
 assert_contains "$nft_out" "limit rate over 6250 kbytes/second" "nftables emits 50Mbps (6250 KB/s) rate limit"
 assert_contains "$nft_out" "limit rate over 6900 kbytes/second" "nftables gives Hysteria2 +10% headroom (6900 KB/s)"
 assert_contains "$nft_out" "ct state new ct count over 100 drop" "nftables emits concurrent connection limit"
-assert_contains "$nft_out" "set ips4_n_001 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "nftables sizes dynamic IP slot set to exact max_ips"
-assert_contains "$nft_out" "chain ipchk_n_001 {" "nftables emits dedicated per-node ipchk chain"
-assert_contains "$nft_out" "meta l4proto tcp ct state new update @ips4_n_001 { ip saddr timeout 10s }" "nftables emits 10s anti-scanner TCP SYN slot update"
-assert_contains "$nft_out" "meta l4proto tcp ct state established,related update @ips4_n_001 { ip saddr timeout 45s }" "nftables emits 45s rolling slot refresh on active TCP"
-assert_contains "$nft_out" "ip saddr != @ips4_n_001 drop" "nftables drops extra IPs immediately at 0ms when set is full"
-assert_contains "$nft_out" "set ips4_n_002 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "each node has its own isolated IP slot set"
-assert_contains "$nft_out" "quota q_n_007 { over 0 bytes }" "disabled node gets over 0 bytes hard block"
+assert_contains "$nft_out" "set ips4_n01 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "nftables sizes dynamic IP slot set to exact max_ips"
+assert_contains "$nft_out" "chain ipchk_n01 {" "nftables emits dedicated per-node ipchk chain"
+assert_contains "$nft_out" "meta l4proto tcp ct state new update @ips4_n01 { ip saddr timeout 10s }" "nftables emits 10s anti-scanner TCP SYN slot update"
+assert_contains "$nft_out" "meta l4proto tcp ct state established,related update @ips4_n01 { ip saddr timeout 45s }" "nftables emits 45s rolling slot refresh on active TCP"
+assert_contains "$nft_out" "ip saddr != @ips4_n01 drop" "nftables drops extra IPs immediately at 0ms when set is full"
+assert_contains "$nft_out" "set ips4_n08 { type ipv4_addr; flags dynamic, timeout; timeout 120s; size 64; }" "max_ips=0 node still gets observation-only IP tracking set"
+assert_contains "$nft_out" "update @ips4_n08 { ip saddr timeout 120s }" "max_ips=0 node tracks active client IPs without dropping"
+assert_contains "$nft_out" "quota q_n07 { over 0 bytes }" "disabled node gets over 0 bytes hard block"
+
+# Clean up temporary n08 before quota stats check
+db_mutate '.nodes = [.nodes[] | select(.id != "n08")]'
 
 # Whitelist-only mode check
 db_mutate '.security.cn_block_mode = "whitelist"'
@@ -253,39 +262,39 @@ assert_contains "$nft_wl" "tcp dport 30001 jump wl_check" "whitelist mode jumps 
 printf '\n=== [6/7] Quota Accounting, Reboot Delta, Monthly Reset, Expiry & Oversell ===\n'
 # Mock fw_read_counters_json for deterministic delta testing
 fw_read_counters_json() {
-    printf '{"n_001":{"in":1000,"out":2000},"n_002":{"in":500,"out":1500}}\n'
+    printf '{"n01":{"in":1000,"out":2000},"n02":{"in":500,"out":1500}}\n'
 }
 quota_sync_counters
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_up_bytes')" "1000" "First sync records up=1000"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_down_bytes')" "2000" "First sync records down=2000"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_up_bytes')" "1000" "First sync records up=1000"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_down_bytes')" "2000" "First sync records down=2000"
 
 # Incremental increase
 fw_read_counters_json() {
-    printf '{"n_001":{"in":1500,"out":3500}}\n'
+    printf '{"n01":{"in":1500,"out":3500}}\n'
 }
 quota_sync_counters
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_up_bytes')" "1500" "Second sync adds delta +500 -> 1500"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_down_bytes')" "3500" "Second sync adds delta +1500 -> 3500"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_up_bytes')" "1500" "Second sync adds delta +500 -> 1500"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_down_bytes')" "3500" "Second sync adds delta +1500 -> 3500"
 
 # Simulated reboot (kernel counter drops back to 400 < 1500) -> adds full 400 without losing prior 1500!
 fw_read_counters_json() {
-    printf '{"n_001":{"in":400,"out":600}}\n'
+    printf '{"n01":{"in":400,"out":600}}\n'
 }
 quota_sync_counters
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_up_bytes')" "1900" "Post-reboot sync preserves totals (1500+400=1900)"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_down_bytes')" "4100" "Post-reboot sync preserves totals (3500+600=4100)"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_up_bytes')" "1900" "Post-reboot sync preserves totals (1500+400=1900)"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_down_bytes')" "4100" "Post-reboot sync preserves totals (3500+600=4100)"
 
 # Quota exceeded & Expiry state transitions
-db_mutate '(.nodes[] | select(.id == "n_001")).quota_bytes = 5000 | (.nodes[] | select(.id == "n_003")).expire_date = "2020-01-01"'
+db_mutate '(.nodes[] | select(.id == "n01")).quota_bytes = 5000 | (.nodes[] | select(.id == "n03")).expire_date = "2020-01-01"'
 quota_evaluate_states && ok "quota_evaluate_states detects quota & expiry transitions" || fail "quota_evaluate_states"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .status')" "quota_exceeded" "n_001 marked quota_exceeded"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_003") | .status')" "expired" "n_003 marked expired"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .status')" "quota_exceeded" "n01 marked quota_exceeded"
+assert_eq "$(db_get '.nodes[] | select(.id == "n03") | .status')" "expired" "n03 marked expired"
 
 # Monthly reset restores quota_exceeded node
-db_mutate '(.nodes[] | select(.id == "n_001")).last_reset_ym = "2020-01" | (.nodes[] | select(.id == "n_001")).reset_day = 1'
+db_mutate '(.nodes[] | select(.id == "n01")).last_reset_ym = "2020-01" | (.nodes[] | select(.id == "n01")).reset_day = 1'
 quota_process_monthly_resets && ok "quota_process_monthly_resets triggers on new month" || fail "monthly reset"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .used_up_bytes')" "0" "monthly reset zeroes used_up_bytes"
-assert_eq "$(db_get '.nodes[] | select(.id == "n_001") | .status')" "active" "monthly reset re-activates quota_exceeded node"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .used_up_bytes')" "0" "monthly reset zeroes used_up_bytes"
+assert_eq "$(db_get '.nodes[] | select(.id == "n01") | .status')" "active" "monthly reset re-activates quota_exceeded node"
 
 # Oversell stats check (7 nodes * 100GB minus n_001=5000B -> 600GB+ vs 500GB host quota)
 oversell_json="$(db_oversell_stats_json)"
