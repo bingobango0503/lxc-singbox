@@ -236,7 +236,7 @@ menu_dashboard() {
             4)
                 printf '\n%s=== 各活跃节点当前在线来源 IP ===%s\n' "$C_BOLD" "$C_RESET"
                 local rows nid port lnote mip ips cnt
-                rows="$(jq -r '.nodes[]? | select(.enabled == true and (.status // "active") == "active") | "\(.id)\t\(.listen_port)\t\(.max_ips // 0)\t\(.local_note // "-")"' "$LSB_DB_FILE")"
+                rows="$(jq -r '.nodes[]? | select(.enabled == true and (.status // "active") == "active") | "\(.id)\t\(.listen_port)\t\(.max_ips // 0)\t\(if (.local_note // "") == "" then "-" else .local_note end)"' "$LSB_DB_FILE")"
                 if [ -z "$rows" ]; then
                     printf '  (暂无活跃节点)\n'
                 else

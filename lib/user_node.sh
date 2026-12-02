@@ -70,7 +70,7 @@ user_list_table() {
             ($used | tostring),
             ($qsum | tostring),
             ($unlim | tostring),
-            (.local_note // "-")
+            (if (.local_note // "") == "" then "-" else .local_note end)
         ] | join("\t")
     ' "$LSB_DB_FILE")"
 
@@ -391,8 +391,8 @@ node_list_table() {
             ((.speed_limit_mbps // 0) | tostring),
             ((.max_conns // 0) | tostring),
             ((.max_ips // 0) | tostring),
-            (.expire_date // "永久"),
-            (.local_note // "-")
+            (if (.expire_date // "") == "" then "永久" else .expire_date end),
+            (if (.local_note // "") == "" then "-" else .local_note end)
         ] | join("\t")
     ' "$LSB_DB_FILE")"
 
