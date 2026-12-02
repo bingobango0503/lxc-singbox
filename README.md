@@ -1,15 +1,16 @@
 # lxc-singbox (`lsb`)
 
-面向 **65MB – 512MB 低配 NAT / LXC 容器** 打造的极致轻量多租户 `sing-box` 节点合租管理脚本。  
-原生兼容 **Debian / Ubuntu (`systemd` + `apt`)** 与 **Alpine Linux (`OpenRC` + `apk` + `BusyBox` + `musl`)**，零常驻面板进程，按需加载模块化 POSIX `sh` 脚本。
+面向 **65MB – 512MB 低配 NAT / LXC 容器** 与 **独立内核 KVM / 物理机 VPS** 打造的极致轻量多租户 `sing-box` 节点合租管理脚本。  
+原生兼容 **Debian / Ubuntu (`systemd` + `apt`)** 与 **Alpine Linux (`OpenRC` + `apk` + `BusyBox` + `musl`)**，零常驻面板进程，自动识别 LXC 与 KVM 虚拟化环境并自适应调优。
 
 ---
 
 ## 核心特性
 
-- **极致轻量（专为 65MB–512MB LXC 优化）**
+- **极致轻量 & LXC / KVM 自适应调优**
   - **0 MB 管理面常驻内存**：无 Web 面板、无 Python、无 Node、无 Caddy/Nginx、无数据库守护进程。
-  - **自适应 cgroup 内存档位**：自动读取容器 cgroup v1/v2 真实内存上限，动态写入 `GOMEMLIMIT` / `GOGC` / `GOMAXPROCS`，杜绝 Go 堆内存暴涨触发 OOM。
+  - **虚拟化与内存四档自适应**：自动区分 **LXC/Docker 容器** 与 **KVM/Xen/物理机**，读取 cgroup 真实内存上限，动态写入 `GOMEMLIMIT` / `GOGC` / `GOMAXPROCS` / `LimitNOFILE`（LXC 防 OOM，1GB+ KVM 释放全性能）。
+  - **自适应网络优化（含 BBR + FQ 探测）**：LXC 下温和探测宿主机 `bbr` 支持与保守缓冲（只读自动跳过，绝不爆内存）；KVM / 独立内核下自动加载 `tcp_bbr`/`sch_fq` 开启 BBR+FQ，并按内存放开高吞吐 QUIC/TCP 缓冲与连接队列；自动提示 `ufw`/`firewalld` 端口放行。
   - **零 GeoIP 进程内存占用**：代理内核不加载 30MB+ 的 `geoip.dat`/`geosite.dat`，全部 IP 拦截与计费下沉至内核态 `nftables`（仅 ~2MB 内核内存）。
   - **Alpine 原生一等支持**：优先拉取 `sing-box` 官方 `-musl` 二进制，完整适配 BusyBox `ash` 与 OpenRC `supervise-daemon`。
 - **7 大主流加密协议（交互选择时附中文特点与端口映射提示）**
@@ -58,11 +59,12 @@ lsb
 
 ## 内存自适应档位说明
 
-| 容器真实内存 (cgroup) | 档位 | `GOMEMLIMIT` | `GOGC` | `GOMAXPROCS` | 默认日志级别 |
+| 实际可用内存 (cgroup / RAM) | 档位 | `GOMEMLIMIT` | `GOGC` | `GOMAXPROCS` | 默认日志级别 |
 |---|---|---|---|---|---|
 | `≤ 96 MB`（如 65MB LXC） | `ultra`（极限档） | `32–48 MiB`（~55%） | `20` | `1` | `disabled` |
-| `97 – 256 MB` | `standard`（标准档） | 容器内存 ~58% | `30` | `2` | `error` |
-| `> 256 MB`（如 512MB） | `comfort`（充裕档） | 容器内存 ~65%（上限 384MiB） | `50` | 自动 | `error` |
+| `97 – 256 MB` | `standard`（标准档） | 可用内存 ~58% | `30` | `2` | `error` |
+| `257 – 768 MB`（如 512MB） | `comfort`（充裕档） | 可用内存 ~65%（上限 480MiB） | `50` | 自动 | `error` |
+| `> 768 MB`（1GB+ KVM / 独服） | `performance`（高性能档） | 可用内存 ~70%（上限 1024MiB） | `100` | 自动 | `error` |
 
 ---
 

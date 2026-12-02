@@ -111,13 +111,17 @@ EOF
 [ ! -e "$inj_file" ] && ok "prompt_input never executes command substitution" || fail "prompt_input executed injection!"
 assert_contains "$inj_out" 'touch' "prompt_input preserves literal input string safely"
 un_prompt_max_conns "0" <<'EOF'
+abc
 120
 EOF
-assert_eq "$LSB_PROMPT_RES" "120" "un_prompt_max_conns returns entered value (no _val shadowing)"
+assert_eq "$LSB_PROMPT_RES" "120" "un_prompt_max_conns retries on invalid input and returns entered value"
 un_prompt_max_ips "0" <<'EOF'
+xyz
 2
 EOF
-assert_eq "$LSB_PROMPT_RES" "2" "un_prompt_max_ips returns entered value (no _val shadowing)"
+assert_eq "$LSB_PROMPT_RES" "2" "un_prompt_max_ips retries on invalid input and returns entered value"
+assert_eq "$(un_parse_expire_input "30")" "$(un_parse_expire_input "+30")" "un_parse_expire_input accepts plain days '30' identically to '+30'"
+un_parse_expire_input "not-a-date" >/dev/null 2>&1 && fail "un_parse_expire_input accepted invalid date!" || ok "un_parse_expire_input rejects invalid date string"
 
 is_valid_date "2026-02-28" && ok "is_valid_date accepts 2026-02-28" || fail "is_valid_date 2026-02-28"
 is_valid_date "2026-02-29" && fail "is_valid_date rejects non-leap 2026-02-29" || ok "is_valid_date rejects non-leap 2026-02-29"
@@ -135,10 +139,24 @@ is_valid_ip_or_cidr ":::" && fail "is_valid_ip_or_cidr rejects ':::'" || ok "is_
 is_valid_ip_or_cidr "1::2::3" && fail "is_valid_ip_or_cidr rejects double '::'" || ok "is_valid_ip_or_cidr rejects 1::2::3"
 is_valid_ip_or_cidr "deadbeef::1" && fail "is_valid_ip_or_cidr rejects >4 hex digits" || ok "is_valid_ip_or_cidr rejects deadbeef::1"
 
-# RAM profile tests across 65MB - 512MB LXC
+# RAM profile tests across 65MB LXC -> 2GB+ KVM
 assert_eq "$(os_ram_profile_params 65)" "ultra 35MiB 20 1" "RAM profile 65MB LXC (ultra)"
 assert_eq "$(os_ram_profile_params 128)" "standard 74MiB 30 2" "RAM profile 128MB LXC (standard)"
 assert_eq "$(os_ram_profile_params 512)" "comfort 332MiB 50 0" "RAM profile 512MB LXC (comfort)"
+assert_eq "$(os_ram_profile_params 1024)" "performance 716MiB 100 0" "RAM profile 1024MB KVM (performance)"
+assert_eq "$(os_ram_profile_params 4096)" "performance 1024MiB 100 0" "RAM profile 4096MB KVM capped at 1024MiB"
+
+# Virtualization label & adaptive network tuning (LXC vs KVM)
+assert_eq "$(os_virt_label lxc)" "LXC 容器" "os_virt_label lxc"
+assert_eq "$(os_virt_label kvm)" "KVM 虚拟机" "os_virt_label kvm"
+assert_eq "$(os_virt_label baremetal)" "物理机 (独立内核)" "os_virt_label baremetal"
+assert_contains "$(os_tcp_net_summary)" "/" "os_tcp_net_summary formats cc / qdisc"
+LSB_IS_LXC=1 LSB_VIRT="lxc" tune_lxc="$(os_apply_net_tuning 0)"
+assert_contains "$tune_lxc" "LXC 温和模式" "os_apply_net_tuning selects LXC conservative mode"
+assert_contains "$tune_lxc" "tcp_congestion_control" "os_apply_net_tuning probes BBR on LXC"
+LSB_IS_LXC=0 LSB_VIRT="kvm" tune_kvm="$(os_apply_net_tuning 0)"
+assert_contains "$tune_kvm" "KVM / 独立内核高性能模式" "os_apply_net_tuning selects KVM high-performance mode"
+assert_contains "$tune_kvm" "default_qdisc" "os_apply_net_tuning probes FQ on KVM"
 
 # Lock + stale PID recovery
 mkdir -p "$LSB_LOCK_DIR"

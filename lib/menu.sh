@@ -41,10 +41,10 @@ menu_header() {
 
     printf '\n'
     hr
-    printf '%s  lxc-singbox (lsb) v%s%s  |  极致轻量 LXC 合租节点管理\n' \
+    printf '%s  lxc-singbox (lsb) v%s%s  |  极致轻量 LXC / KVM 合租节点管理\n' \
         "$C_BOLD" "$LSB_VERSION" "${sname:+  [${sname}]}$C_RESET"
     hr
-    printf '  系统: %s (%s/%s)   容器内存: %s / %s MB   防火墙: %s\n' "$LSB_OS" "$LSB_ARCH" "$LSB_INIT" "$ram_used" "$ram_tot" "$fw_st"
+    printf '  环境: %s (%s/%s/%s)   内存: %s / %s MB   防火墙: %s\n' "$LSB_OS" "$LSB_ARCH" "$LSB_INIT" "$(os_virt_label)" "$ram_used" "$ram_tot" "$fw_st"
     printf '  内核: sing-box %s [%b]   对外地址: %s\n' "$ver" "$pid" "$host"
     printf '  节点: %s   总流量: %s   总带宽: %s\n' \
         "$port_info" \
@@ -95,33 +95,66 @@ menu_first_run_wizard() {
         [ -n "$cur_v6" ] && db_mutate --arg v6 "$cur_v6" '.meta.ipv6 = $v6' >/dev/null 2>&1 || true
     fi
 
-    local new_name="" new_host="" new_maxp="" new_qgb="" new_bw="" new_rday=""
+    local new_name="" new_host="" new_maxp="" new_qgb="" new_bw="" new_rday="" _wtmp=""
     printf '\n%s[步骤 1/8] 本机名称标识（仅本机展示用，如 LA-NTT-9929）%s\n' "$C_CYAN" "$C_RESET"
     prompt_input new_name "本机名称" "$cur_name" || return 0
 
     printf '\n%s[步骤 2/8] 对外连接地址（自动探测 IPv4=%s | IPv6=%s）%s\n' "$C_CYAN" "${cur_v4:-无}" "${cur_v6:-无}" "$C_RESET"
-    prompt_input new_host "自定义对外域名或共享 NAT IP（直接回车使用探测 IP）" "$cur_host" || return 0
-    if ! menu_valid_public_host "$new_host"; then
-        log_warn "对外地址格式无效，保留原值 (${cur_host:-自动探测 IP})。"
-        new_host="$cur_host"
-    fi
+    while true; do
+        prompt_input new_host "自定义对外域名或共享 NAT IP（直接回车使用探测 IP）" "$cur_host" || return 0
+        if menu_valid_public_host "$new_host"; then
+            break
+        fi
+        log_err "对外地址格式无效，请输入合法域名或 IP（不含 http:// 或端口），或直接回车跳过。"
+    done
 
-    printf '\n%s[步骤 3/8] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_maxp "剩余可用端口映射数量" "$cur_maxp" || return 0
-    new_maxp="$(norm_uint "$new_maxp" 2>/dev/null || echo 0)"
+    if [ "$LSB_IS_LXC" -eq 1 ]; then
+        printf '\n%s[步骤 3/8] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    else
+        printf '\n%s[步骤 3/8] 可用端口数量上限（检测到 %s：独立公网 IP 通常无端口映射限制，直接回车选 0=不限；NAT 机填面板剩余映射数）%s\n' "$C_CYAN" "$(os_virt_label)" "$C_RESET"
+    fi
+    while true; do
+        prompt_input new_maxp "剩余可用端口映射数量" "$cur_maxp" || return 0
+        _wtmp="$(norm_uint "$new_maxp" 2>/dev/null || true)"
+        if [ -n "$_wtmp" ]; then
+            new_maxp="$_wtmp"
+            break
+        fi
+        log_err "请输入非负整数（如 0、10、20），请重新输入。"
+    done
 
     printf '\n%s[步骤 4/8] 本机月总流量套餐 GB（仅用于展示剩余未分配流量与超售率，0=不限）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_qgb "服务器月总流量 (GB)" "$cur_qgb" || return 0
-    new_qgb="$(norm_float "$new_qgb" 2>/dev/null || echo 0)"
+    while true; do
+        prompt_input new_qgb "服务器月总流量 (GB)" "$cur_qgb" || return 0
+        _wtmp="$(norm_float "$new_qgb" 2>/dev/null || true)"
+        if [ -n "$_wtmp" ]; then
+            new_qgb="$_wtmp"
+            break
+        fi
+        log_err "请输入非负数字（如 0、500、1024），请重新输入。"
+    done
 
     printf '\n%s[步骤 5/8] 本机总带宽 Mbps（如 500、1000，创建节点限速时作为参考，0=不限）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_bw "服务器总带宽 (Mbps)" "$cur_bw" || return 0
-    new_bw="$(norm_uint "$new_bw" 2>/dev/null || echo 0)"
+    while true; do
+        prompt_input new_bw "服务器总带宽 (Mbps)" "$cur_bw" || return 0
+        _wtmp="$(norm_uint "$new_bw" 2>/dev/null || true)"
+        if [ -n "$_wtmp" ]; then
+            new_bw="$_wtmp"
+            break
+        fi
+        log_err "请输入非负整数（如 0、500、1000），请重新输入。"
+    done
 
     printf '\n%s[步骤 6/8] 本机账单每月流量重置日（1-28，创建节点时自动作为默认重置日，0=不设置）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_rday "流量重置日期 (1-28)" "$cur_rday" || return 0
-    new_rday="$(norm_uint "$new_rday" 2>/dev/null || echo 0)"
-    [ "$new_rday" -gt 28 ] && new_rday="0"
+    while true; do
+        prompt_input new_rday "流量重置日期 (1-28)" "$cur_rday" || return 0
+        _wtmp="$(norm_uint "$new_rday" 2>/dev/null || true)"
+        if [ -n "$_wtmp" ] && [ "$_wtmp" -le 28 ]; then
+            new_rday="$_wtmp"
+            break
+        fi
+        log_err "请输入 0-28 之间的整数（0 表示不设置），请重新输入。"
+    done
 
     if ! db_mutate \
         --arg sn "$new_name" \
@@ -169,9 +202,9 @@ menu_first_run_wizard() {
         fi
     fi
 
-    printf '\n%s[步骤 8/8] LXC 温和网络参数优化（降低握手延迟/防空闲降速，自动跳过宿主机只读项，开机自动恢复）%s\n' "$C_CYAN" "$C_RESET"
-    if confirm_yn "是否立即执行 LXC 温和网络参数优化？" "y"; then
-        os_apply_lxc_safe_tuning 0
+    printf '\n%s[步骤 8/8] 自适应网络参数优化（已识别: %s — 探测启用 BBR/FQ、防空闲降速与内存匹配缓冲，开机自动恢复）%s\n' "$C_CYAN" "$(os_virt_label)" "$C_RESET"
+    if confirm_yn "是否立即执行自适应网络参数优化？" "y"; then
+        os_apply_net_tuning 0
     else
         db_mutate '.meta.lxc_tcp_tune = false' >/dev/null 2>&1 || true
     fi
@@ -439,6 +472,7 @@ menu_system() {
         lvl="$(db_get '.meta.log_level // "error"')"
 
         printf '\n%s=== 4. 系统与网络设置 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '虚拟化与网络拥塞   : %s  |  TCP 拥塞/队列: %s\n' "$(os_virt_label)" "$(os_tcp_net_summary)"
         printf '自定义对外地址/DDNS: %s  (探测 IPv4: %s | IPv6: %s)\n' "${pub_h:-未设置}" "${v4:-无}" "${v6:-无}"
         printf '出站 IP 策略       : %s   日志级别: %s\n' "$ost" "$lvl"
         hr
@@ -446,8 +480,8 @@ menu_system() {
         printf '  2) 重新自动探测本机公网 IPv4 / IPv6\n'
         printf '  3) 修改出站 IP 优先级（auto / ipv4_only / ipv6_only / prefer_ipv4 / prefer_ipv6）\n'
         printf '  4) 修改 sing-box 日志级别（disabled / error / warn / info）\n'
-        printf '  5) 执行 LXC 温和网络参数优化（降低握手延迟/防空闲降速，自动跳过容器只读项）\n'
-        printf '  6) 重新探测容器防火墙内核能力\n'
+        printf '  5) 执行自适应网络参数优化（自动识别 LXC/KVM：探测启用 BBR/FQ 与内存匹配缓冲）\n'
+        printf '  6) 重新探测防火墙内核能力\n'
         printf '  7) 重新运行本机初始化配置向导（端口数/总流量/总带宽/重置日/落地防护/网络优化）\n'
         printf '  0) 返回主菜单\n'
 
@@ -516,7 +550,7 @@ menu_system() {
                 fi
                 press_any_key
                 ;;
-            5) os_apply_lxc_safe_tuning 0; press_any_key ;;
+            5) os_apply_net_tuning 0; press_any_key ;;
             6)
                 fw_probe_caps 1
                 log_ok "当前防火墙能力: $(fw_cap_summary)"

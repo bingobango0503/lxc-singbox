@@ -624,12 +624,18 @@ engine_show_status() {
         rss="0.0"
     fi
 
-    printf '\n%s=== sing-box 内核与容器运行状态 ===%s\n' "$C_BOLD" "$C_RESET"
-    printf '系统环境    : %s (%s / %s / %s)\n' "$LSB_OS" "$LSB_ARCH" "$LSB_INIT" "$( [ "$LSB_IS_LXC" -eq 1 ] && echo "LXC/容器" || echo "物理/VM" )"
+    printf '\n%s=== sing-box 内核与系统运行状态 ===%s\n' "$C_BOLD" "$C_RESET"
+    printf '系统环境    : %s (%s / %s / %s)\n' "$LSB_OS" "$LSB_ARCH" "$LSB_INIT" "$(os_virt_label)"
+    printf '网络拥塞/队列: %s\n' "$(os_tcp_net_summary)"
     printf '内核状态    : %b\n' "$state"
     printf '内核版本    : %s\n' "$ver"
     printf '内核内存占用: %s MB (RSS)\n' "$rss"
-    printf '容器内存占用: %s MB / %s MB (档位: %s, GOMEMLIMIT=%s, GOGC=%s)\n' "$ram_used" "$ram_total" "$tier" "$memlimit" "$gogc"
+    printf '系统内存占用: %s MB / %s MB (档位: %s, GOMEMLIMIT=%s, GOGC=%s)\n' "$ram_used" "$ram_total" "$tier" "$memlimit" "$gogc"
+    local host_fw=""
+    host_fw="$(os_detect_host_firewall 2>/dev/null || true)"
+    if [ -n "$host_fw" ]; then
+        printf '%s宿主防火墙  : 检测到 %s 处于运行状态（请确保节点端口已在 %s 及云安全组放行）%s\n' "$C_YELLOW" "$host_fw" "$host_fw" "$C_RESET"
+    fi
     if [ -f "$LSB_DB_FILE" ]; then
         local active_cnt total_cnt
         total_cnt="$(db_get '.nodes | length')"

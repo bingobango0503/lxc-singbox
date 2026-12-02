@@ -9,6 +9,7 @@ LSB_INIT="none"
 LSB_ARCH=""
 LSB_IS_MUSL=0
 LSB_IS_LXC=0
+LSB_VIRT="unknown"
 LSB_APT_UPDATED=0
 
 os_detect() {
@@ -50,16 +51,107 @@ os_detect() {
         fi
     done
 
+    # Container checks MUST run first (containers inside KVM hosts still inherit DMI/CPU hypervisor info)
     LSB_IS_LXC=0
-    if [ -f /.dockerenv ] || [ -f /proc/user_beancounters ]; then
+    LSB_VIRT="unknown"
+    local _cv="" _dmi=""
+    if [ -f /.dockerenv ]; then
         LSB_IS_LXC=1
-    elif [ -r /proc/1/environ ] && tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -qiE '^container=(lxc|lxc-libvirt|docker|podman|openvz)'; then
+        LSB_VIRT="docker"
+    elif [ -f /proc/user_beancounters ]; then
         LSB_IS_LXC=1
-    elif command -v systemd-detect-virt >/dev/null 2>&1; then
-        if systemd-detect-virt -c >/dev/null 2>&1; then
+        LSB_VIRT="openvz"
+    elif [ -r /proc/1/environ ]; then
+        _cv="$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | awk -F= '$1=="container"{print tolower($2); exit}')"
+        case "$_cv" in
+            lxc|lxc-libvirt) LSB_IS_LXC=1; LSB_VIRT="lxc" ;;
+            docker|podman|oci) LSB_IS_LXC=1; LSB_VIRT="docker" ;;
+            openvz) LSB_IS_LXC=1; LSB_VIRT="openvz" ;;
+        esac
+    fi
+
+    if [ "$LSB_IS_LXC" -eq 0 ] && command -v systemd-detect-virt >/dev/null 2>&1; then
+        _cv="$(systemd-detect-virt -c 2>/dev/null || true)"
+        if [ -n "$_cv" ] && [ "$_cv" != "none" ]; then
             LSB_IS_LXC=1
+            LSB_VIRT="$_cv"
         fi
     fi
+
+    if [ "$LSB_IS_LXC" -eq 0 ] && [ -r /proc/1/cgroup ]; then
+        if grep -qiE ':(/lxc|/lxc\.payload|/docker|/kubepods)' /proc/1/cgroup 2>/dev/null; then
+            LSB_IS_LXC=1
+            if grep -qi '/docker' /proc/1/cgroup 2>/dev/null; then
+                LSB_VIRT="docker"
+            else
+                LSB_VIRT="lxc"
+            fi
+        fi
+    fi
+
+    # Full-kernel VM (KVM/Xen/VMware/Hyper-V) or Bare-Metal detection
+    if [ "$LSB_IS_LXC" -eq 0 ]; then
+        if command -v systemd-detect-virt >/dev/null 2>&1; then
+            _cv="$(systemd-detect-virt -v 2>/dev/null || true)"
+            [ -n "$_cv" ] && [ "$_cv" != "none" ] && LSB_VIRT="$_cv"
+        fi
+        if [ "$LSB_VIRT" = "unknown" ]; then
+            _dmi="$(cat /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/board_vendor 2>/dev/null | tr 'A-Z' 'a-z' || true)"
+            case "$_dmi" in
+                *kvm*|*qemu*|*bochs*|*openstack*|*"standard pc"*|*"amazon ec2"*|*digitalocean*|*vultr*|*hetzner*)
+                    LSB_VIRT="kvm" ;;
+                *vmware*)     LSB_VIRT="vmware" ;;
+                *virtualbox*) LSB_VIRT="virtualbox" ;;
+                *microsoft*|*hyper-v*) LSB_VIRT="hyperv" ;;
+                *xen*)        LSB_VIRT="xen" ;;
+            esac
+        fi
+        if [ "$LSB_VIRT" = "unknown" ]; then
+            if [ -r /proc/cpuinfo ] && grep -qiE '^flags.*hypervisor|model name.*(qemu|kvm)' /proc/cpuinfo 2>/dev/null; then
+                LSB_VIRT="kvm"
+            else
+                LSB_VIRT="baremetal"
+            fi
+        fi
+    fi
+}
+
+os_virt_label() {
+    case "${1:-$LSB_VIRT}" in
+        lxc|lxc-libvirt) echo "LXC 容器" ;;
+        docker|podman|oci) echo "Docker/OCI 容器" ;;
+        openvz) echo "OpenVZ 容器" ;;
+        kvm|qemu|amazon|oracle) echo "KVM 虚拟机" ;;
+        xen) echo "Xen 虚拟机" ;;
+        vmware) echo "VMware 虚拟机" ;;
+        hyperv|microsoft) echo "Hyper-V 虚拟机" ;;
+        virtualbox) echo "VirtualBox 虚拟机" ;;
+        baremetal) echo "物理机 (独立内核)" ;;
+        *) [ "$LSB_IS_LXC" -eq 1 ] && echo "容器" || echo "独立内核 VM" ;;
+    esac
+}
+
+os_tcp_net_summary() {
+    local cc="未知" qd="宿主机管理"
+    [ -r /proc/sys/net/ipv4/tcp_congestion_control ] && cc="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "未知")"
+    [ -r /proc/sys/net/core/default_qdisc ] && qd="$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo "宿主机管理")"
+    printf '%s / %s\n' "$cc" "$qd"
+}
+
+os_detect_host_firewall() {
+    if command -v ufw >/dev/null 2>&1; then
+        if ufw status 2>/dev/null | grep -qi '^Status:[[:space:]]*active'; then
+            echo "ufw"
+            return 0
+        fi
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        if [ "$(firewall-cmd --state 2>/dev/null || true)" = "running" ]; then
+            echo "firewalld"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 # Read real container RAM in MiB (cgroup v2 -> cgroup v1 -> /proc/meminfo; 32-bit shell safe via awk)
@@ -131,24 +223,32 @@ os_ram_profile_params() {
         limit_mb=$((ram_mb * 58 / 100))
         gogc=30
         procs=2
-    else
+    elif [ "$ram_mb" -le 768 ]; then
         tier="comfort"
         limit_mb=$((ram_mb * 65 / 100))
-        [ "$limit_mb" -gt 384 ] && limit_mb=384
+        [ "$limit_mb" -gt 480 ] && limit_mb=480
         gogc=50
+        procs=0
+    else
+        # 1GB+ KVM / dedicated VPS: higher memory headroom & Go default GOGC=100 for lower GC CPU jitter
+        tier="performance"
+        limit_mb=$((ram_mb * 70 / 100))
+        [ "$limit_mb" -gt 1024 ] && limit_mb=1024
+        gogc=100
         procs=0
     fi
     printf '%s %sMiB %s %s\n' "$tier" "$limit_mb" "$gogc" "$procs"
 }
 
-# Safe file-descriptor limit capped by container hard limit (prevents unprivileged LXC ulimit failure)
+# Safe file-descriptor limit: 65535 on LXC, up to 262144 on KVM/bare-metal, always capped by hard limit
 os_safe_nofile_limit() {
-    local hard
-    hard="$(ulimit -Hn 2>/dev/null || echo 65535)"
-    if is_uint "$hard" && [ "$hard" -gt 0 ] && [ "$hard" -lt 65535 ]; then
+    local target=65535 hard
+    [ "${LSB_IS_LXC:-0}" -eq 0 ] && target=262144
+    hard="$(ulimit -Hn 2>/dev/null || echo "$target")"
+    if is_uint "$hard" && [ "$hard" -gt 0 ] && [ "$hard" -lt "$target" ]; then
         echo "$hard"
     else
-        echo "65535"
+        echo "$target"
     fi
 }
 
@@ -597,53 +697,176 @@ os_find_singbox_pid() {
     return 1
 }
 
-# LXC-safe mild TCP tuning: writes directly to /proc/sys/ (does not require procps/sysctl binary!)
-os_apply_lxc_safe_tuning() {
+# Helper: write a single sysctl parameter via /proc/sys/ (handles multi-value strings safely without procps)
+_os_sysctl_apply_one() {
+    local quiet="$1"
+    local key="$2"
+    local val="$3"
+    local desc="$4"
+    local path cur
+    path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
+    if [ -r "$path" ]; then
+        cur="$(cat "$path" 2>/dev/null | tr '\t' ' ' | sed 's/  */ /g; s/^ *//; s/ *$//')"
+        if [ "$cur" = "$val" ]; then
+            _TUN_OK=$((_TUN_OK + 1))
+            [ "$quiet" != "1" ] && printf '  %s[已启用]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
+            return 0
+        fi
+    fi
+    if [ -w "$path" ] && (printf '%s\n' "$val" > "$path") 2>/dev/null; then
+        _TUN_OK=$((_TUN_OK + 1))
+        [ "$quiet" != "1" ] && printf '  %s[已生效]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
+        return 0
+    fi
+    _TUN_SKIP=$((_TUN_SKIP + 1))
+    if [ "$quiet" != "1" ]; then
+        if [ "$LSB_IS_LXC" -eq 1 ]; then
+            printf '  %s[已跳过]%s   %s  — 宿主机只读锁定（属 LXC 正常现象）\n' "$C_YELLOW" "$C_RESET" "$key"
+        else
+            printf '  %s[已跳过]%s   %s  — 当前内核不支持或无写入权限\n' "$C_YELLOW" "$C_RESET" "$key"
+        fi
+    fi
+    return 1
+}
+
+# Adaptive network parameter tuning for BOTH LXC containers and KVM / Bare-Metal VPS:
+# - Auto-probes BBR + FQ (on KVM loads tcp_bbr/sch_fq modules if needed; on LXC respects host read-only)
+# - Scales socket/TCP buffers safely by virtualization mode + real RAM (never bloats 65MB LXC, unlocks gigabit KVM)
+# - Never replaces kernel and requires zero external sysctl/procps binary
+os_apply_net_tuning() {
     local quiet="${1:-0}"
-    local ram_mb rmem_max
+    [ "$LSB_VIRT" = "unknown" ] && os_detect
+    local ram_mb vlabel rmem_max tcp_rmem="" tcp_wmem="" somax="" backlog=""
     ram_mb="$(os_detect_ram_mb)"
-    if [ "$ram_mb" -le 96 ]; then
-        rmem_max=524288
-    elif [ "$ram_mb" -le 256 ]; then
-        rmem_max=1048576
+    vlabel="$(os_virt_label)"
+
+    if [ "$LSB_IS_LXC" -eq 1 ]; then
+        if [ "$ram_mb" -le 96 ]; then
+            rmem_max=524288
+        elif [ "$ram_mb" -le 256 ]; then
+            rmem_max=1048576
+        else
+            rmem_max=2097152
+        fi
     else
-        rmem_max=2097152
+        # Independent kernel (KVM / Xen / VMware / Bare-Metal)
+        if [ "$ram_mb" -le 256 ]; then
+            rmem_max=2097152
+        elif [ "$ram_mb" -le 768 ]; then
+            rmem_max=8388608
+            tcp_rmem="4096 87380 8388608"
+            tcp_wmem="4096 65536 8388608"
+            somax=4096
+            backlog=4096
+        else
+            rmem_max=16777216
+            tcp_rmem="4096 87380 16777216"
+            tcp_wmem="4096 65536 16777216"
+            somax=8192
+            backlog=8192
+        fi
     fi
 
     if [ "$quiet" != "1" ]; then
-        printf '\n%s=== LXC 温和网络参数优化 ===%s\n' "$C_BOLD" "$C_RESET"
-        printf '作用：针对 LXC 容器共享宿主机内核的特点，在不换内核、不爆内存的前提下，\n'
-        printf '      温和优化跨境连接延迟与防空闲降速；宿主机锁定的只读参数会自动安全跳过。\n\n'
+        printf '\n%s=== 自适应网络参数优化 (%s | %sMB) ===%s\n' "$C_BOLD" "$vlabel" "$ram_mb" "$C_RESET"
+        if [ "$LSB_IS_LXC" -eq 1 ]; then
+            printf '模式：LXC 温和模式 — 探测启用 BBR、防空闲降速、按内存保守控制缓冲区；宿主机只读项自动安全跳过。\n\n'
+        else
+            printf '模式：KVM / 独立内核高性能模式 — 启用 BBR+FQ、按内存自适应高吞吐 QUIC/TCP 缓冲与连接队列。\n\n'
+        fi
     fi
 
-    local applied=0 skipped=0 kv key val desc path item
-    for item in \
-        "net.ipv4.tcp_slow_start_after_idle=0|空闲后不回落慢启动（恢复打开网页/代理更快）" \
-        "net.ipv4.tcp_mtu_probing=1|开启路径 MTU 自动探测（减少跨境丢包/黑洞卡顿）" \
-        "net.ipv4.tcp_fastopen=3|开启 TCP Fast Open（降低 TCP 握手延迟）" \
-        "net.core.rmem_max=${rmem_max}|按容器内存(${ram_mb}MB)调优 TCP 接收缓冲上限" \
-        "net.core.wmem_max=${rmem_max}|按容器内存(${ram_mb}MB)调优 TCP 发送缓冲上限"
-    do
-        kv="${item%%|*}"
-        desc="${item#*|}"
-        key="${kv%%=*}"
-        val="${kv#*=}"
-        path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
-        if [ -w "$path" ] && (printf '%s\n' "$val" > "$path") 2>/dev/null; then
-            applied=$((applied + 1))
-            [ "$quiet" != "1" ] && printf '  %s[已生效]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
-        else
-            skipped=$((skipped + 1))
-            [ "$quiet" != "1" ] && printf '  %s[已跳过]%s   %s  — 宿主机只读锁定（属 LXC 正常现象）\n' "$C_YELLOW" "$C_RESET" "$key"
+    _TUN_OK=0
+    _TUN_SKIP=0
+
+    # On KVM / independent kernel, attempt to load BBR & FQ kernel modules before sysctl writes
+    if [ "$LSB_IS_LXC" -eq 0 ] && command -v modprobe >/dev/null 2>&1; then
+        modprobe tcp_bbr 2>/dev/null || true
+        modprobe sch_fq 2>/dev/null || true
+    fi
+
+    # 1) Queue discipline: FQ (falls back to fq_codel on KVM; cleanly reports host-managed on LXC)
+    local qd_path="/proc/sys/net/core/default_qdisc" cur_qd=""
+    if [ -r "$qd_path" ]; then
+        cur_qd="$(cat "$qd_path" 2>/dev/null || true)"
+    fi
+    if [ "$cur_qd" = "fq" ] || [ "$cur_qd" = "fq_codel" ]; then
+        _TUN_OK=$((_TUN_OK + 1))
+        [ "$quiet" != "1" ] && printf '  %s[已启用]%s   net.core.default_qdisc=%s  — 公平队列调度（配合 BBR 平滑发包）\n' "$C_GREEN" "$C_RESET" "$cur_qd"
+    elif [ -w "$qd_path" ] && (printf 'fq\n' > "$qd_path") 2>/dev/null; then
+        _TUN_OK=$((_TUN_OK + 1))
+        [ "$quiet" != "1" ] && printf '  %s[已生效]%s   net.core.default_qdisc=fq  — 启用 FQ 公平队列（配合 BBR 最佳）\n' "$C_GREEN" "$C_RESET"
+    elif [ -w "$qd_path" ] && (printf 'fq_codel\n' > "$qd_path") 2>/dev/null; then
+        _TUN_OK=$((_TUN_OK + 1))
+        [ "$quiet" != "1" ] && printf '  %s[已生效]%s   net.core.default_qdisc=fq_codel  — 启用 FQ-CoDel 队列（降级替代 FQ）\n' "$C_GREEN" "$C_RESET"
+    else
+        _TUN_SKIP=$((_TUN_SKIP + 1))
+        if [ "$quiet" != "1" ]; then
+            if [ "$LSB_IS_LXC" -eq 1 ]; then
+                printf '  %s[已跳过]%s   net.core.default_qdisc  — 宿主机全局项（BBR 内置 pacing 仍正常工作）\n' "$C_YELLOW" "$C_RESET"
+            else
+                printf '  %s[已跳过]%s   net.core.default_qdisc  — 内核未加载 sch_fq 模块\n' "$C_YELLOW" "$C_RESET"
+            fi
         fi
-    done
+    fi
+
+    # 2) TCP Congestion Control: BBR (per-netns on modern kernels — works on BOTH KVM and BBR-enabled LXC!)
+    local cc_path="/proc/sys/net/ipv4/tcp_congestion_control"
+    local av_path="/proc/sys/net/ipv4/tcp_available_congestion_control"
+    local cur_cc="" avail_cc=""
+    [ -r "$cc_path" ] && cur_cc="$(cat "$cc_path" 2>/dev/null || true)"
+    [ -r "$av_path" ] && avail_cc="$(cat "$av_path" 2>/dev/null || true)"
+    if [ "$cur_cc" = "bbr" ]; then
+        _TUN_OK=$((_TUN_OK + 1))
+        [ "$quiet" != "1" ] && printf '  %s[已启用]%s   net.ipv4.tcp_congestion_control=bbr  — 当前内核已开启 BBR 拥塞控制\n' "$C_GREEN" "$C_RESET"
+    elif printf ' %s ' "$avail_cc" | grep -q ' bbr '; then
+        if [ -w "$cc_path" ] && (printf 'bbr\n' > "$cc_path") 2>/dev/null; then
+            _TUN_OK=$((_TUN_OK + 1))
+            [ "$quiet" != "1" ] && printf '  %s[已生效]%s   net.ipv4.tcp_congestion_control=bbr  — 已切换为 BBR（大幅提升高延迟抗丢包速率）\n' "$C_GREEN" "$C_RESET"
+        else
+            _TUN_SKIP=$((_TUN_SKIP + 1))
+            [ "$quiet" != "1" ] && printf '  %s[已跳过]%s   net.ipv4.tcp_congestion_control  — 宿主机只读锁定（当前为 %s）\n' "$C_YELLOW" "$C_RESET" "${cur_cc:-未知}"
+        fi
+    else
+        _TUN_SKIP=$((_TUN_SKIP + 1))
+        if [ "$quiet" != "1" ]; then
+            if [ "$LSB_IS_LXC" -eq 1 ]; then
+                printf '  %s[已跳过]%s   net.ipv4.tcp_congestion_control  — 宿主机未加载 tcp_bbr 模块（当前 %s）\n' "$C_YELLOW" "$C_RESET" "${cur_cc:-未知}"
+            else
+                printf '  %s[已跳过]%s   net.ipv4.tcp_congestion_control  — 内核未内置 tcp_bbr 模块（当前 %s）\n' "$C_YELLOW" "$C_RESET" "${cur_cc:-未知}"
+            fi
+        fi
+    fi
+
+    # 3) Common latency & path-MTU improvements
+    _os_sysctl_apply_one "$quiet" "net.ipv4.tcp_slow_start_after_idle" "0" "空闲后不回落慢启动（恢复打开网页/代理更快）" || true
+    _os_sysctl_apply_one "$quiet" "net.ipv4.tcp_mtu_probing" "1" "开启路径 MTU 自动探测（减少跨境丢包/黑洞卡顿）" || true
+    _os_sysctl_apply_one "$quiet" "net.ipv4.tcp_fastopen" "3" "开启 TCP Fast Open（降低 TCP 握手延迟）" || true
+
+    # 4) Adaptive socket buffers & KVM high-concurrency queue parameters
+    _os_sysctl_apply_one "$quiet" "net.core.rmem_max" "$rmem_max" "按内存(${ram_mb}MB/${vlabel})调优接收缓冲上限" || true
+    _os_sysctl_apply_one "$quiet" "net.core.wmem_max" "$rmem_max" "按内存(${ram_mb}MB/${vlabel})调优发送缓冲上限" || true
+    if [ -n "$tcp_rmem" ]; then
+        _os_sysctl_apply_one "$quiet" "net.ipv4.tcp_rmem" "$tcp_rmem" "KVM 高带宽 TCP 接收窗口自适应" || true
+        _os_sysctl_apply_one "$quiet" "net.ipv4.tcp_wmem" "$tcp_wmem" "KVM 高带宽 TCP 发送窗口自适应" || true
+    fi
+    if [ -n "$somax" ]; then
+        _os_sysctl_apply_one "$quiet" "net.core.somaxconn" "$somax" "提高 TCP 全连接队列上限（高并发不丢连接）" || true
+        _os_sysctl_apply_one "$quiet" "net.core.netdev_max_backlog" "$backlog" "提高网卡收包积压队列（减少突发丢包）" || true
+    fi
+
     if [ "$quiet" != "1" ]; then
         printf '\n'
-        log_ok "探测完成：已生效 ${applied} 项，宿主机只读跳过 ${skipped} 项（已记录，重启后自动生效）。"
+        log_ok "探测完成 (${vlabel})：已生效/已启用 ${_TUN_OK} 项，跳过 ${_TUN_SKIP} 项（已记录，重启后自动生效）。"
         if [ -f "$LSB_DB_FILE" ] && command -v jq >/dev/null 2>&1; then
             db_mutate '.meta.lxc_tcp_tune = true' >/dev/null 2>&1 || true
         fi
     fi
+}
+
+# Backward-compatible alias for existing callers/hooks
+os_apply_lxc_safe_tuning() {
+    os_apply_net_tuning "$@"
 }
 
 os_install_cron_jobs() {

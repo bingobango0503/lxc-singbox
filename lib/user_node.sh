@@ -7,23 +7,32 @@ LSB_PROMPT_RES=""
 
 un_parse_expire_input() {
     local inp="$1"
+    local d=""
     case "$inp" in
         ""|"0"|"none"|"永久")
             echo ""
             return 0
             ;;
         +*)
-            local d
             d="$(norm_uint "${inp#+}" 2>/dev/null || true)"
-            if [ -n "$d" ] && [ "$d" -gt 0 ]; then
+            if [ -n "$d" ] && [ "$d" -ge 1 ] && [ "$d" -le 36500 ]; then
                 date_add_days "$d"
                 return 0
             fi
             return 1
             ;;
-        *)
+        *[!0-9]*)
             if is_valid_date "$inp"; then
                 echo "$inp"
+                return 0
+            fi
+            return 1
+            ;;
+        *)
+            # Pure positive integer (e.g. "30") treated identically to "+30" (30 days from today)
+            d="$(norm_uint "$inp" 2>/dev/null || true)"
+            if [ -n "$d" ] && [ "$d" -ge 1 ] && [ "$d" -le 36500 ]; then
+                date_add_days "$d"
                 return 0
             fi
             return 1
@@ -116,30 +125,46 @@ un_validate_new_listen_port() {
 
 un_prompt_max_conns() {
     local cur="${1:-0}"
-    local in_val=""
+    local in_val="" norm=""
     printf '\n%s[说明] 最大并发连接数 = 此节点同一时刻允许打开的连接总条数。%s\n' "$C_CYAN" "$C_RESET"
     printf '%s       注意：正常浏览一个网页或刷视频会同时开启 20~80 条连接，填 1 会导致打不开网页！%s\n' "$C_CYAN" "$C_RESET"
     printf '%s       个人日常建议 100~200，或填 0（不限制）；如只想限制“几个人同时用”，请看下一项。%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input in_val "最大并发连接数（0=不限制，推荐 0 或 100）" "$cur" || return 1
-    in_val="$(norm_uint "$in_val" 2>/dev/null || echo 0)"
-    if [ "$in_val" -ge 1 ] && [ "$in_val" -le 15 ]; then
-        printf '%s[提醒] 你输入了 %s 条并发连接，数值过小会导致网页/视频频繁断流打不开！%s\n' "$C_YELLOW" "$in_val" "$C_RESET"
-        if confirm_yn "是否改为 0（不限制并发连接数，仅用下一项限制在线设备/IP数）？" "y"; then
-            in_val="0"
+    while true; do
+        prompt_input in_val "最大并发连接数（0=不限制，推荐 0 或 100）" "$cur" || return 1
+        norm="$(norm_uint "$in_val" 2>/dev/null || true)"
+        if [ -z "$norm" ]; then
+            log_err "请输入非负整数（如 0 或 100），请重新输入。"
+            continue
         fi
-    fi
+        in_val="$norm"
+        if [ "$in_val" -ge 1 ] && [ "$in_val" -le 15 ]; then
+            printf '%s[提醒] 你输入了 %s 条并发连接，数值过小会导致网页/视频频繁断流打不开！%s\n' "$C_YELLOW" "$in_val" "$C_RESET"
+            if confirm_yn "是否改为 0（不限制并发连接数，仅用下一项限制在线设备/IP数）？" "y"; then
+                in_val="0"
+            fi
+        fi
+        break
+    done
     LSB_PROMPT_RES="$in_val"
     return 0
 }
 
 un_prompt_max_ips() {
     local cur="${1:-0}"
-    local in_val=""
+    local in_val="" norm=""
     printf '\n%s[说明] 同时在线独立 IP 数（仅针对「当前这一条节点」独立生效，绝不影响机主或其他租户的节点！）%s\n' "$C_CYAN" "$C_RESET"
     printf '%s       原理：在内核实时限制同一时刻最多几个不同公网 IP 连接此节点端口，超出的第 N+1 个 IP 秒级丢包拦截；%s\n' "$C_CYAN" "$C_RESET"
     printf '%s             原设备断开或切 WiFi/5G 后约 45 秒自动释放名额。填 1=防多人共用，填 0=不限制。%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input in_val "当前节点最多允许同时在线的独立 IP 数（0=不限制）" "$cur" || return 1
-    in_val="$(norm_uint "$in_val" 2>/dev/null || echo 0)"
+    while true; do
+        prompt_input in_val "当前节点最多允许同时在线的独立 IP 数（0=不限制）" "$cur" || return 1
+        norm="$(norm_uint "$in_val" 2>/dev/null || true)"
+        if [ -z "$norm" ]; then
+            log_err "请输入非负整数（如 0、1、3），请重新输入。"
+            continue
+        fi
+        in_val="$norm"
+        break
+    done
     LSB_PROMPT_RES="$in_val"
     return 0
 }
@@ -235,17 +260,20 @@ node_add_interactive() {
 
     local pchoice="" proto="" opt=""
     printf '\n'
-    prompt_input pchoice "请输入协议编号 [1-7]" "1" || return 0
-    case "$pchoice" in
-        1) proto="vless-reality" ;;
-        2) proto="ss-2022" ;;
-        3) proto="hysteria2" ;;
-        4) proto="tuic" ;;
-        5) proto="anytls" ;;
-        6) proto="trojan" ;;
-        7) proto="socks5" ;;
-        *) log_err "无效协议编号。"; return 1 ;;
-    esac
+    while true; do
+        prompt_input pchoice "请输入协议编号 [1-7]（输入 0 取消）" "1" || return 0
+        case "$pchoice" in
+            0|q|Q) return 0 ;;
+            1) proto="vless-reality"; break ;;
+            2) proto="ss-2022"; break ;;
+            3) proto="hysteria2"; break ;;
+            4) proto="tuic"; break ;;
+            5) proto="anytls"; break ;;
+            6) proto="trojan"; break ;;
+            7) proto="socks5"; break ;;
+            *) log_err "无效协议编号，请输入 1-7（或输入 0 取消）。" ;;
+        esac
+    done
 
     if [ "$proto" = "vless-reality" ]; then
         proto_pick_reality_sni "www.microsoft.com" || return 0
@@ -259,25 +287,31 @@ node_add_interactive() {
         printf '  5) 2022-blake3-aes-256-gcm        %s— 新一代 SS-2022 256位强加密（32字节密钥，推荐）%s\n' "$C_GREEN" "$C_RESET"
         printf '  6) 2022-blake3-chacha20-poly1305  %s— 新一代 SS-2022 ChaCha20（32字节密钥，无 AES-NI 推荐）%s\n' "$C_CYAN" "$C_RESET"
         local mc=""
-        prompt_input mc "请选择加密方式 [1-6]" "5" || return 0
-        case "$mc" in
-            1) opt="aes-128-gcm" ;;
-            2) opt="aes-256-gcm" ;;
-            3) opt="chacha20-ietf-poly1305" ;;
-            4) opt="2022-blake3-aes-128-gcm" ;;
-            5) opt="2022-blake3-aes-256-gcm" ;;
-            6) opt="2022-blake3-chacha20-poly1305" ;;
-            *) opt="2022-blake3-aes-256-gcm" ;;
-        esac
+        while true; do
+            prompt_input mc "请选择加密方式 [1-6]" "5" || return 0
+            case "$mc" in
+                1) opt="aes-128-gcm"; break ;;
+                2) opt="aes-256-gcm"; break ;;
+                3) opt="chacha20-ietf-poly1305"; break ;;
+                4) opt="2022-blake3-aes-128-gcm"; break ;;
+                5) opt="2022-blake3-aes-256-gcm"; break ;;
+                6) opt="2022-blake3-chacha20-poly1305"; break ;;
+                *) log_err "无效编号，请输入 1-6。" ;;
+            esac
+        done
     fi
 
     local def_port lport pport
     def_port="$(os_pick_high_port)"
     printf '\n%s[端口提示] %s%s\n' "$C_YELLOW" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
     printf '%s           （若供应商面板的外网映射端口与监听端口不同，创建后可在「编辑节点」中单独修改外网端口）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input lport "监听端口（自动随机高位端口，直接回车即可）" "$def_port" || return 0
-    un_validate_new_listen_port "$lport" "" || return 1
-    lport="$(norm_uint "$lport")"
+    while true; do
+        prompt_input lport "监听端口（自动随机高位端口，直接回车即可）" "$def_port" || return 0
+        if un_validate_new_listen_port "$lport" ""; then
+            lport="$(norm_uint "$lport")"
+            break
+        fi
+    done
     pport="$lport"
 
     local local_note="" def_pub pub_name=""
@@ -286,37 +320,65 @@ node_add_interactive() {
     def_pub="$(proto_default_prefix "$proto")-${pport}"
     prompt_input pub_name "对外节点名称（仅用于分享链接 #名称，回车使用默认）" "$def_pub" || return 0
 
-    local quota_gb="0" quota_bytes=0 bmode_c="1" bmode="both" mult="1.0" def_rday reset_day="0"
+    local quota_gb="0" quota_bytes=0 bmode_c="1" bmode="both" mult="1.0" def_rday reset_day="0" norm_tmp=""
     printf '\n'
     un_print_host_quota_hint
-    prompt_input quota_gb "流量上限 GB（输入 0 表示不限制，例如 100）" "0" || return 0
-    quota_gb="$(norm_float "$quota_gb" 2>/dev/null || true)"
-    if [ -z "$quota_gb" ]; then
-        log_err "流量上限必须为非负数字。"
-        return 1
-    fi
+    while true; do
+        prompt_input quota_gb "流量上限 GB（输入 0 表示不限制，例如 100）" "0" || return 0
+        norm_tmp="$(norm_float "$quota_gb" 2>/dev/null || true)"
+        if [ -n "$norm_tmp" ]; then
+            quota_gb="$norm_tmp"
+            break
+        fi
+        log_err "流量上限必须为非负数字（如 0、100、50.5），请重新输入。"
+    done
     quota_bytes="$(gb_to_bytes "$quota_gb")"
 
     def_rday="$(db_get '.meta.host_reset_day // 0')"
     if num_gt "$quota_bytes" 0; then
         printf '计费方向：1) 双向计费(上行+下行)  2) 仅出站/下行计费\n'
-        prompt_input bmode_c "请选择计费方向 [1-2]" "1" || return 0
-        [ "$bmode_c" = "2" ] && bmode="out_only" || bmode="both"
+        while true; do
+            prompt_input bmode_c "请选择计费方向 [1-2]" "1" || return 0
+            case "$bmode_c" in
+                1) bmode="both"; break ;;
+                2) bmode="out_only"; break ;;
+                *) log_err "请输入 1 或 2。" ;;
+            esac
+        done
 
-        prompt_input mult "计费倍率（默认 1.0，例如 0.5 / 1.5 / 2.0）" "1.0" || return 0
-        mult="$(norm_float "$mult" 2>/dev/null || echo "1.0")"
-        is_positive_float "$mult" || mult="1.0"
+        while true; do
+            prompt_input mult "计费倍率（默认 1.0，例如 0.5 / 1.5 / 2.0）" "1.0" || return 0
+            norm_tmp="$(norm_float "$mult" 2>/dev/null || true)"
+            if [ -n "$norm_tmp" ] && is_positive_float "$norm_tmp"; then
+                mult="$norm_tmp"
+                break
+            fi
+            log_err "计费倍率必须为大于 0 的数字（如 1.0 或 1.5），请重新输入。"
+        done
 
-        prompt_input reset_day "每月流量重置日（1-28，输入 0 表示不自动月结重置）" "$def_rday" || return 0
-        reset_day="$(norm_uint "$reset_day" 2>/dev/null || echo 0)"
-        [ "$reset_day" -gt 28 ] && reset_day="0"
+        while true; do
+            prompt_input reset_day "每月流量重置日（1-28，输入 0 表示不自动月结重置）" "$def_rday" || return 0
+            norm_tmp="$(norm_uint "$reset_day" 2>/dev/null || true)"
+            if [ -n "$norm_tmp" ] && [ "$norm_tmp" -le 28 ]; then
+                reset_day="$norm_tmp"
+                break
+            fi
+            log_err "重置日必须为 0-28 的整数，请重新输入。"
+        done
     fi
 
     local speed_mbps="0" max_conns="0" max_ips="0"
     printf '\n'
     un_print_host_bw_hint
-    prompt_input speed_mbps "速率上限 Mbps（0 表示不限速，例如 50）" "0" || return 0
-    speed_mbps="$(norm_uint "$speed_mbps" 2>/dev/null || echo 0)"
+    while true; do
+        prompt_input speed_mbps "速率上限 Mbps（0 表示不限速，例如 50）" "0" || return 0
+        norm_tmp="$(norm_uint "$speed_mbps" 2>/dev/null || true)"
+        if [ -n "$norm_tmp" ]; then
+            speed_mbps="$norm_tmp"
+            break
+        fi
+        log_err "速率上限必须为非负整数（如 0 或 50），请重新输入。"
+    done
 
     un_prompt_max_conns "0" || return 0
     max_conns="$LSB_PROMPT_RES"
@@ -326,13 +388,13 @@ node_add_interactive() {
 
     local exp_in="" exp_date=""
     printf '\n'
-    prompt_input exp_in "到期日（格式 YYYY-MM-DD 或 +30 表示30天后，直接回车=永久）" "" || return 0
-    if [ -n "$exp_in" ]; then
-        exp_date="$(un_parse_expire_input "$exp_in")" || {
-            log_err "日期格式无效，应为 YYYY-MM-DD 或 +天数（如 +30）。"
-            return 1
-        }
-    fi
+    while true; do
+        prompt_input exp_in "到期日（格式 YYYY-MM-DD 或天数如 30 / +30，直接回车=永久）" "" || return 0
+        if exp_date="$(un_parse_expire_input "$exp_in")"; then
+            break
+        fi
+        log_err "日期格式无效，请输入 YYYY-MM-DD、天数（如 30 或 +30），或直接回车设为永久。"
+    done
 
     # If created before this month's reset_day, leave last_reset_ym empty so current month resets on schedule!
     local params_json nid now ym dom snap
@@ -413,8 +475,20 @@ node_add_interactive() {
         "$C_GREEN" "$C_RESET" "$nid" "$(proto_label "$proto")" "$lport" "${exp_date:-永久}"
     [ -n "$local_note" ] && printf '%s仅本机备注: %s（绝不包含在下方链接中）%s\n' "$C_CYAN" "$local_note" "$C_RESET"
     printf '\n%s节点分享链接：%s\n%s\n\n' "$C_BOLD" "$C_RESET" "$uri"
-    printf '%s[端口映射提醒] 端口 %s；%s%s\n' \
-        "$C_YELLOW" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
+    if [ "${LSB_IS_LXC:-1}" -eq 1 ]; then
+        printf '%s[端口映射提醒] 端口 %s；%s%s\n' \
+            "$C_YELLOW" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
+    else
+        printf '%s[端口放行提醒] 端口 %s；%s（独立公网 KVM 若有云安全组请同步放行）%s\n' \
+            "$C_YELLOW" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
+        local hfw=""
+        hfw="$(os_detect_host_firewall 2>/dev/null || true)"
+        if [ "$hfw" = "ufw" ]; then
+            printf '%s[宿主防火墙提醒] 检测到 ufw 正在运行，如客户端连不上请执行: ufw allow %s%s\n' "$C_YELLOW" "$lport" "$C_RESET"
+        elif [ "$hfw" = "firewalld" ]; then
+            printf '%s[宿主防火墙提醒] 检测到 firewalld 正在运行，如客户端连不上请放行端口 %s%s\n' "$C_YELLOW" "$lport" "$C_RESET"
+        fi
+    fi
 }
 
 # Helper: transactional edit with auto-rollback if engine_apply_all fails
@@ -442,14 +516,15 @@ node_manage_single() {
 
     local raw_in="" nid=""
     printf '\n'
-    prompt_input raw_in "请输入要管理的节点 ID（如 n01 或直接输数字 1，回车返回）" "" || return 0
-    [ -z "$raw_in" ] && return 0
-
-    nid="$(db_resolve_node_id "$raw_in" 2>/dev/null || true)"
-    if [ -z "$nid" ]; then
-        log_err "未找到节点: $raw_in"
-        return 1
-    fi
+    while true; do
+        prompt_input raw_in "请输入要管理的节点 ID（如 n01 或直接输数字 1，回车返回）" "" || return 0
+        [ -z "$raw_in" ] && return 0
+        nid="$(db_resolve_node_id "$raw_in" 2>/dev/null || true)"
+        if [ -n "$nid" ]; then
+            break
+        fi
+        log_err "未找到节点: ${raw_in}，请重新输入（直接回车返回）。"
+    done
 
     while true; do
         quota_sync_counters >/dev/null 2>&1 || true
@@ -528,16 +603,26 @@ node_manage_single() {
                 fi
                 ;;
             3)
-                local nlp="" npp=""
-                prompt_input nlp "新的容器监听端口" "$lport" || continue
-                un_validate_new_listen_port "$nlp" "$lport" || continue
-                nlp="$(norm_uint "$nlp")"
-                prompt_input npp "外网 NAT 映射端口（与监听端口一致直接回车）" "$nlp" || continue
-                if ! is_valid_port "$npp"; then
-                    log_err "外网端口号无效。"
-                    continue
-                fi
-                npp="$(norm_uint "$npp")"
+                local nlp="" npp="" _cancel=0
+                while true; do
+                    prompt_input nlp "新的监听端口（输入 q 取消）" "$lport" || { _cancel=1; break; }
+                    case "$nlp" in q|Q) _cancel=1; break ;; esac
+                    if un_validate_new_listen_port "$nlp" "$lport"; then
+                        nlp="$(norm_uint "$nlp")"
+                        break
+                    fi
+                done
+                [ "$_cancel" -eq 1 ] && continue
+                while true; do
+                    prompt_input npp "外网 NAT 映射端口（与监听端口一致直接回车，输入 q 取消）" "$nlp" || { _cancel=1; break; }
+                    case "$npp" in q|Q) _cancel=1; break ;; esac
+                    if is_valid_port "$npp"; then
+                        npp="$(norm_uint "$npp")"
+                        break
+                    fi
+                    log_err "外网端口号无效（需为 1-65535），请重新输入。"
+                done
+                [ "$_cancel" -eq 1 ] && continue
                 snap="$(db_snapshot_create)" || continue
                 if db_mutate --arg id "$nid" --argjson lp "$nlp" --argjson pp "$npp" \
                     '(.nodes[] | select(.id == $id)) |= (.listen_port = $lp | .public_port = $pp)'; then
@@ -547,24 +632,50 @@ node_manage_single() {
                 fi
                 ;;
             4)
-                local qgb="" qb bm_c="" bm nm="" nr=""
+                local qgb="" qb bm_c="" bm nm="" nr="" _tmp="" _cancel=0
                 un_print_host_quota_hint
-                prompt_input qgb "新的流量上限 GB（0=不限）" "$(LC_ALL=C awk -v b="$qbytes" 'BEGIN{printf "%.2f", b/1073741824}')" || continue
-                qgb="$(norm_float "$qgb" 2>/dev/null || true)"
-                if [ -z "$qgb" ]; then
-                    log_err "输入数字无效。"
-                    continue
-                fi
+                while true; do
+                    prompt_input qgb "新的流量上限 GB（0=不限，输入 q 取消）" "$(LC_ALL=C awk -v b="$qbytes" 'BEGIN{printf "%.2f", b/1073741824}')" || { _cancel=1; break; }
+                    case "$qgb" in q|Q) _cancel=1; break ;; esac
+                    _tmp="$(norm_float "$qgb" 2>/dev/null || true)"
+                    if [ -n "$_tmp" ]; then
+                        qgb="$_tmp"
+                        break
+                    fi
+                    log_err "流量上限必须为非负数字，请重新输入。"
+                done
+                [ "$_cancel" -eq 1 ] && continue
                 qb="$(gb_to_bytes "$qgb")"
                 printf '计费方向：1) 双向计费  2) 仅出站计费\n'
-                prompt_input bm_c "请选择 [1-2]" "$( [ "$bmode" = "out_only" ] && echo 2 || echo 1 )" || continue
-                [ "$bm_c" = "2" ] && bm="out_only" || bm="both"
-                prompt_input nm "计费倍率" "$mult" || continue
-                nm="$(norm_float "$nm" 2>/dev/null || echo "$mult")"
-                is_positive_float "$nm" || nm="$mult"
-                prompt_input nr "月结重置日 (1-28, 0=关闭)" "$rday" || continue
-                nr="$(norm_uint "$nr" 2>/dev/null || echo "$rday")"
-                [ "$nr" -gt 28 ] && nr="$rday"
+                while true; do
+                    prompt_input bm_c "请选择 [1-2]" "$( [ "$bmode" = "out_only" ] && echo 2 || echo 1 )" || { _cancel=1; break; }
+                    case "$bm_c" in
+                        1) bm="both"; break ;;
+                        2) bm="out_only"; break ;;
+                        *) log_err "请输入 1 或 2。" ;;
+                    esac
+                done
+                [ "$_cancel" -eq 1 ] && continue
+                while true; do
+                    prompt_input nm "计费倍率" "$mult" || { _cancel=1; break; }
+                    _tmp="$(norm_float "$nm" 2>/dev/null || true)"
+                    if [ -n "$_tmp" ] && is_positive_float "$_tmp"; then
+                        nm="$_tmp"
+                        break
+                    fi
+                    log_err "计费倍率必须为大于 0 的数字，请重新输入。"
+                done
+                [ "$_cancel" -eq 1 ] && continue
+                while true; do
+                    prompt_input nr "月结重置日 (1-28, 0=关闭)" "$rday" || { _cancel=1; break; }
+                    _tmp="$(norm_uint "$nr" 2>/dev/null || true)"
+                    if [ -n "$_tmp" ] && [ "$_tmp" -le 28 ]; then
+                        nr="$_tmp"
+                        break
+                    fi
+                    log_err "重置日必须为 0-28 的整数，请重新输入。"
+                done
+                [ "$_cancel" -eq 1 ] && continue
 
                 snap="$(db_snapshot_create)" || continue
                 if db_mutate --arg id "$nid" --argjson qb "$qb" --arg bm "$bm" --argjson m "$nm" --argjson r "$nr" \
@@ -576,19 +687,24 @@ node_manage_single() {
                 fi
                 ;;
             5)
-                local nspd=""
+                local nspd="" _tmp="" _cancel=0
                 un_print_host_bw_hint
-                prompt_input nspd "新的速率上限 Mbps（0=不限速）" "$spd" || continue
-                nspd="$(norm_uint "$nspd" 2>/dev/null || true)"
-                if [ -n "$nspd" ]; then
-                    snap="$(db_snapshot_create)" || continue
-                    if db_mutate --arg id "$nid" --argjson s "$nspd" '(.nodes[] | select(.id == $id)).speed_limit_mbps = $s'; then
-                        un_apply_or_rollback "$snap" "速率上限已更新。"
-                    else
-                        db_snapshot_discard "$snap"
+                while true; do
+                    prompt_input nspd "新的速率上限 Mbps（0=不限速，输入 q 取消）" "$spd" || { _cancel=1; break; }
+                    case "$nspd" in q|Q) _cancel=1; break ;; esac
+                    _tmp="$(norm_uint "$nspd" 2>/dev/null || true)"
+                    if [ -n "$_tmp" ]; then
+                        nspd="$_tmp"
+                        break
                     fi
+                    log_err "请输入非负整数（如 0 或 50），请重新输入。"
+                done
+                [ "$_cancel" -eq 1 ] && continue
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg id "$nid" --argjson s "$nspd" '(.nodes[] | select(.id == $id)).speed_limit_mbps = $s'; then
+                    un_apply_or_rollback "$snap" "速率上限已更新。"
                 else
-                    log_err "请输入非负整数。"
+                    db_snapshot_discard "$snap"
                 fi
                 ;;
             6)
@@ -606,18 +722,22 @@ node_manage_single() {
                 fi
                 ;;
             7)
-                local nexp_in="" nexp=""
-                prompt_input nexp_in "新到期日（YYYY-MM-DD / +天数 如 +30 / 输入 0 设为永久）" "$exp" || continue
-                if nexp="$(un_parse_expire_input "$nexp_in")"; then
-                    snap="$(db_snapshot_create)" || continue
-                    if db_mutate --arg id "$nid" --arg e "$nexp" '(.nodes[] | select(.id == $id)).expire_date = $e'; then
-                        quota_evaluate_states || true
-                        un_apply_or_rollback "$snap" "到期日已更新为: ${nexp:-永久}。"
-                    else
-                        db_snapshot_discard "$snap"
+                local nexp_in="" nexp="" _cancel=0
+                while true; do
+                    prompt_input nexp_in "新到期日（YYYY-MM-DD / 天数如 30 或 +30 / 输入 0 设为永久 / q 取消）" "$exp" || { _cancel=1; break; }
+                    case "$nexp_in" in q|Q) _cancel=1; break ;; esac
+                    if nexp="$(un_parse_expire_input "$nexp_in")"; then
+                        break
                     fi
+                    log_err "日期格式无效，请输入 YYYY-MM-DD、天数（如 30 或 +30）或 0（永久）。"
+                done
+                [ "$_cancel" -eq 1 ] && continue
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg id "$nid" --arg e "$nexp" '(.nodes[] | select(.id == $id)).expire_date = $e'; then
+                    quota_evaluate_states || true
+                    un_apply_or_rollback "$snap" "到期日已更新为: ${nexp:-永久}。"
                 else
-                    log_err "日期格式无效。"
+                    db_snapshot_discard "$snap"
                 fi
                 ;;
             8)

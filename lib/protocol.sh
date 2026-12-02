@@ -128,7 +128,13 @@ proto_pick_reality_sni() {
     printf '  %s3)%s 手动输入自定义域名\n' "$C_GREEN" "$C_RESET"
 
     local mode=""
-    prompt_input mode "请选择 [1-3]" "1" || return 1
+    while true; do
+        prompt_input mode "请选择 [1-3]" "1" || return 1
+        case "$mode" in
+            1|2|3) break ;;
+            *) log_err "请输入 1、2 或 3。" ;;
+        esac
+    done
     case "$mode" in
         2)
             LSB_PICKED_SNI="$cur_sni"
@@ -136,14 +142,14 @@ proto_pick_reality_sni() {
             ;;
         3)
             local custom=""
-            prompt_input custom "请输入自定义伪装域名（纯域名如 www.apple.com，不含 https://）" "$cur_sni" || return 1
-            if is_valid_hostname "$custom"; then
-                LSB_PICKED_SNI="$custom"
-            else
-                log_warn "域名格式无效，保留默认域名 ${cur_sni}。"
-                LSB_PICKED_SNI="$cur_sni"
-            fi
-            return 0
+            while true; do
+                prompt_input custom "请输入自定义伪装域名（纯域名如 www.apple.com，不含 https://）" "$cur_sni" || return 1
+                if is_valid_hostname "$custom"; then
+                    LSB_PICKED_SNI="$custom"
+                    return 0
+                fi
+                log_err "域名格式无效，请输入合法纯域名（如 www.apple.com），或直接回车使用默认。"
+            done
             ;;
         *)
             log_info "正在检测中国大陆可访问的 TLS 1.3 + HTTP/2 候选域名，请稍候..."
@@ -163,30 +169,32 @@ $list_txt
 EOF
             printf '  %s M)%s 手动输入自定义域名\n' "$C_YELLOW" "$C_RESET"
 
-            local pick=""
-            prompt_input pick "请选择编号 [1-${idx}] 或输入 M 手动输入" "1" || return 1
-            case "$pick" in
-                m|M)
-                    local custom=""
-                    prompt_input custom "请输入自定义伪装域名（纯域名）" "$cur_sni" || return 1
-                    if is_valid_hostname "$custom"; then
-                        LSB_PICKED_SNI="$custom"
-                    else
-                        log_warn "域名格式无效，回退为 ${cur_sni}。"
-                        LSB_PICKED_SNI="$cur_sni"
-                    fi
-                    ;;
-                *)
-                    local pnum
-                    pnum="$(norm_uint "$pick" 2>/dev/null || echo 0)"
-                    if [ "$pnum" -ge 1 ] && [ "$pnum" -le "$idx" ]; then
-                        LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | sed -n "${pnum}p" | awk -F'\t' '{print $2}')"
-                    else
-                        LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | head -n 1 | awk -F'\t' '{print $2}')"
-                    fi
-                    [ -z "$LSB_PICKED_SNI" ] && LSB_PICKED_SNI="$cur_sni"
-                    ;;
-            esac
+            local pick="" pnum="" custom=""
+            while true; do
+                prompt_input pick "请选择编号 [1-${idx}] 或输入 M 手动输入" "1" || return 1
+                case "$pick" in
+                    m|M)
+                        while true; do
+                            prompt_input custom "请输入自定义伪装域名（纯域名如 www.apple.com）" "$cur_sni" || return 1
+                            if is_valid_hostname "$custom"; then
+                                LSB_PICKED_SNI="$custom"
+                                break
+                            fi
+                            log_err "域名格式无效，请重新输入（不含 https://）。"
+                        done
+                        break
+                        ;;
+                    *)
+                        pnum="$(norm_uint "$pick" 2>/dev/null || echo 0)"
+                        if [ "$pnum" -ge 1 ] && [ "$pnum" -le "$idx" ]; then
+                            LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | sed -n "${pnum}p" | awk -F'\t' '{print $2}')"
+                            [ -z "$LSB_PICKED_SNI" ] && LSB_PICKED_SNI="$cur_sni"
+                            break
+                        fi
+                        log_err "无效选择，请输入 1-${idx} 之间的编号或 M。"
+                        ;;
+                esac
+            done
             log_ok "已选择 Reality 伪装域名: ${LSB_PICKED_SNI}"
             return 0
             ;;

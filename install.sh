@@ -204,6 +204,8 @@ engine_start >/dev/null 2>&1 || true
 printf '\n%s====================================================================%s\n' "$C_GREEN" "$C_RESET"
 printf '%s  lxc-singbox v%s 安装完成！%s\n' "$C_BOLD" "$LSB_VERSION" "$C_RESET"
 printf '  • 快捷管理命令  : %slsb%s\n' "$C_GREEN" "$C_RESET"
+printf '  • 运行环境      : %s (%s / %s / %sMB)\n' "$(os_virt_label)" "$LSB_OS" "$LSB_INIT" "$RAM_MB"
+printf '  • 网络拥塞/队列 : %s\n' "$(os_tcp_net_summary)"
 printf '  • 内核版本      : sing-box %s\n' "$(engine_current_version 2>/dev/null || echo "未知")"
 printf '  • 探测公网地址  : IPv4=%s  IPv6=%s\n' "${PUB_V4:-无}" "${PUB_V6:-无}"
 printf '  • 防火墙能力    : %s\n' "$(fw_cap_summary)"
