@@ -1,0 +1,78 @@
+#!/bin/sh
+# lxc-singbox (lsb) - Main Entrypoint
+# Run `lsb` to open the interactive management menu.
+# Internal background hooks (`__cron`, `__boot`) load only minimal modules for near-zero RAM.
+
+set -u
+
+LSB_LIB_DIR="${LSB_LIB_DIR:-/usr/local/lib/lxc-singbox}"
+
+# Support running directly from a cloned repository during development
+if [ ! -f "${LSB_LIB_DIR}/core.sh" ]; then
+    _self_dir="$(CDPATH='' cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd)"
+    if [ -f "${_self_dir}/lib/core.sh" ]; then
+        LSB_LIB_DIR="${_self_dir}/lib"
+    fi
+fi
+
+if [ ! -f "${LSB_LIB_DIR}/core.sh" ]; then
+    printf '[错误] 找不到 lxc-singbox 模块目录: %s\n' "$LSB_LIB_DIR" >&2
+    exit 1
+fi
+
+# Load core minimal modules first
+# shellcheck source=lib/core.sh
+. "${LSB_LIB_DIR}/core.sh"
+# shellcheck source=lib/os.sh
+. "${LSB_LIB_DIR}/os.sh"
+# shellcheck source=lib/db.sh
+. "${LSB_LIB_DIR}/db.sh"
+# shellcheck source=lib/firewall.sh
+. "${LSB_LIB_DIR}/firewall.sh"
+# shellcheck source=lib/engine.sh
+. "${LSB_LIB_DIR}/engine.sh"
+# shellcheck source=lib/quota.sh
+. "${LSB_LIB_DIR}/quota.sh"
+
+case "${1:-}" in
+    __cron)
+        require_root
+        quota_run_cron
+        exit $?
+        ;;
+    __boot)
+        require_root
+        quota_run_boot
+        exit $?
+        ;;
+esac
+
+# Load interactive management modules on demand
+# shellcheck source=lib/protocol.sh
+. "${LSB_LIB_DIR}/protocol.sh"
+# shellcheck source=lib/user_node.sh
+. "${LSB_LIB_DIR}/user_node.sh"
+# shellcheck source=lib/backup.sh
+. "${LSB_LIB_DIR}/backup.sh"
+# shellcheck source=lib/menu.sh
+. "${LSB_LIB_DIR}/menu.sh"
+
+require_root
+os_detect
+
+if ! command -v jq >/dev/null 2>&1; then
+    log_warn "检测到未安装 jq，正在尝试自动安装..."
+    pkg_install_tracked jq || {
+        log_err "安装 jq 失败，请手动安装后再运行 lsb。"
+        exit 1
+    }
+fi
+
+db_init
+
+# Re-attach tty if launched via piped shell
+if [ ! -t 0 ] && [ -r /dev/tty ]; then
+    exec </dev/tty
+fi
+
+menu_main

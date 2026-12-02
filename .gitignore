@@ -1,0 +1,14 @@
+# Local secrets & tokens (NEVER commit!)
+link.md
+*.token
+*.secret
+.env
+.env.*
+
+# Runtime / test temporary files
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+tests/.tmp/
