@@ -502,8 +502,24 @@ os_remove_service_user() {
     fi
 }
 
-# Find running sing-box PID (BusyBox-safe /proc scan fallback)
+# Find running sing-box PID (scans /proc first so OpenRC supervise-daemon PID is never confused with sing-box)
 os_find_singbox_pid() {
+    local d pid
+    for d in /proc/[0-9]*; do
+        [ -r "${d}/cmdline" ] || continue
+        if tr '\0' ' ' < "${d}/cmdline" 2>/dev/null | grep -q "${LSB_SINGBOX_BIN}.*${LSB_CFG_FILE}"; then
+            # Skip wrapper/supervisor processes like OpenRC supervise-daemon
+            if [ -r "${d}/comm" ]; then
+                case "$(cat "${d}/comm" 2>/dev/null || true)" in
+                    *supervise*|sh|ash|dash|bash) continue ;;
+                esac
+            fi
+            pid="${d#/proc/}"
+            echo "$pid"
+            return 0
+        fi
+    done
+
     if [ "$LSB_INIT" = "systemd" ]; then
         local p
         p="$(systemctl show -p MainPID --value "$LSB_SVC_NAME" 2>/dev/null || true)"
@@ -511,28 +527,12 @@ os_find_singbox_pid() {
             echo "$p"
             return 0
         fi
-    elif [ "$LSB_INIT" = "openrc" ] && [ -r "/run/${LSB_SVC_NAME}.pid" ]; then
-        local p
-        p="$(cat "/run/${LSB_SVC_NAME}.pid" 2>/dev/null || true)"
-        if is_uint "$p" && [ "$p" -gt 0 ] && kill -0 "$p" 2>/dev/null; then
-            echo "$p"
-            return 0
-        fi
     fi
-    # Fallback: scan /proc/*/cmdline
-    local d pid
-    for d in /proc/[0-9]*; do
-        [ -r "${d}/cmdline" ] || continue
-        if tr '\0' ' ' < "${d}/cmdline" 2>/dev/null | grep -q "${LSB_SINGBOX_BIN}.*${LSB_CFG_FILE}"; then
-            pid="${d#/proc/}"
-            echo "$pid"
-            return 0
-        fi
-    done
     return 1
 }
 
-# LXC-safe mild TCP tuning: probes writability, never touches swap/kernel, respects small RAM
+# LXC-safe mild TCP tuning: probes writability, explains each parameter clearly,
+# never touches swap/kernel, and caps buffers proportionally for small LXC RAM.
 os_apply_lxc_safe_tuning() {
     local ram_mb rmem_max
     ram_mb="$(os_detect_ram_mb)"
@@ -545,24 +545,33 @@ os_apply_lxc_safe_tuning() {
         rmem_max=2097152
     fi
 
-    local applied=0 skipped=0 kv key val path
-    for kv in \
-        "net.ipv4.tcp_slow_start_after_idle=0" \
-        "net.ipv4.tcp_mtu_probing=1" \
-        "net.ipv4.tcp_fastopen=3" \
-        "net.core.rmem_max=${rmem_max}" \
-        "net.core.wmem_max=${rmem_max}"
+    printf '\n%s=== LXC 温和网络参数优化 ===%s\n' "$C_BOLD" "$C_RESET"
+    printf '作用：针对 LXC 容器共享宿主机内核的特点，在不换内核、不爆内存的前提下，\n'
+    printf '      温和优化跨境连接延迟与防空闲降速；宿主机锁定的只读参数会自动安全跳过。\n\n'
+
+    local applied=0 skipped=0 key val desc path
+    for item in \
+        "net.ipv4.tcp_slow_start_after_idle=0|空闲后不回落慢启动（恢复打开网页/代理更快）" \
+        "net.ipv4.tcp_mtu_probing=1|开启路径 MTU 自动探测（减少跨境丢包/黑洞卡顿）" \
+        "net.ipv4.tcp_fastopen=3|开启 TCP Fast Open（降低 TCP 握手延迟）" \
+        "net.core.rmem_max=${rmem_max}|按容器内存(${ram_mb}MB)调优 TCP 接收缓冲上限" \
+        "net.core.wmem_max=${rmem_max}|按容器内存(${ram_mb}MB)调优 TCP 发送缓冲上限"
     do
+        kv="${item%%|*}"
+        desc="${item#*|}"
         key="${kv%%=*}"
         val="${kv#*=}"
         path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
         if [ -w "$path" ] && sysctl -qw "${key}=${val}" 2>/dev/null; then
             applied=$((applied + 1))
+            printf '  %s[已生效]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
         else
             skipped=$((skipped + 1))
+            printf '  %s[已跳过]%s   %s  — 宿主机只读锁定（属 LXC 正常现象）\n' "$C_YELLOW" "$C_RESET" "$key"
         fi
     done
-    log_info "LXC 温和网络参数探测完成：已生效 ${applied} 项，容器只读跳过 ${skipped} 项（安全不报错）。"
+    printf '\n'
+    log_ok "探测完成：已生效 ${applied} 项，宿主机只读跳过 ${skipped} 项。"
 }
 
 # Setup periodic cron job (5-minute quota/expiry sync) & boot restore

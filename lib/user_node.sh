@@ -101,11 +101,99 @@ $rows
 EOF
 }
 
-# Interactive add user; optionally outputs created user_id to var name $1
+# Global return slot to avoid POSIX sh local variable shadowing bugs with eval
+LSB_SELECTED_UID=""
+
+# Show current host traffic budget & remaining unallocated quota (purely informational)
+un_print_host_quota_hint() {
+    local sj host_q alloc unlim
+    sj="$(db_oversell_stats_json)"
+    host_q="$(printf '%s' "$sj" | jq -r '.host_monthly_quota_bytes')"
+    alloc="$(printf '%s' "$sj" | jq -r '.allocated_quota_bytes')"
+    unlim="$(printf '%s' "$sj" | jq -r '.unlimited_nodes')"
+
+    if [ "${host_q:-0}" -gt 0 ]; then
+        if [ "$alloc" -le "$host_q" ]; then
+            local rem=$((host_q - alloc))
+            printf '%s[流量参考] 服务器总流量: %s | 已分配: %s | 剩余未分配: %s' \
+                "$C_CYAN" "$(format_bytes "$host_q")" "$(format_bytes "$alloc")" "$(format_bytes "$rem")"
+        else
+            local over=$((alloc - host_q))
+            local pct
+            pct="$(awk -v a="$alloc" -v h="$host_q" 'BEGIN{ printf "%.1f", (a * 100.0) / h }')"
+            printf '%s[流量参考] 服务器总流量: %s | 已分配: %s | 已超售: %s (超售率 %s%%)' \
+                "$C_YELLOW" "$(format_bytes "$host_q")" "$(format_bytes "$alloc")" "$(format_bytes "$over")" "$pct"
+        fi
+        [ "${unlim:-0}" -gt 0 ] && printf ' (另有 %s 条不限流量节点)' "$unlim"
+        printf '%s\n' "$C_RESET"
+    else
+        printf '%s[流量参考] 本机总流量未设置 | 当前节点已分配配额合计: %s (另有 %s 条不限流量节点)%s\n' \
+            "$C_CYAN" "$(format_bytes "$alloc")" "$unlim" "$C_RESET"
+    fi
+}
+
+un_print_host_bw_hint() {
+    local sj hbw abw
+    sj="$(db_oversell_stats_json)"
+    hbw="$(printf '%s' "$sj" | jq -r '.host_bandwidth_mbps')"
+    abw="$(printf '%s' "$sj" | jq -r '.allocated_speed_mbps')"
+    if [ "${hbw:-0}" -gt 0 ]; then
+        printf '%s[带宽参考] 服务器总带宽: %s Mbps | 现有节点限速合计: %s Mbps%s\n' \
+            "$C_CYAN" "$hbw" "$abw" "$C_RESET"
+    fi
+}
+
+un_print_host_port_hint() {
+    local sj max_p used_p
+    sj="$(db_oversell_stats_json)"
+    max_p="$(printf '%s' "$sj" | jq -r '.max_port_mappings')"
+    used_p="$(printf '%s' "$sj" | jq -r '.node_total')"
+    if [ "${max_p:-0}" -gt 0 ]; then
+        local rem=$((max_p - used_p))
+        if [ "$rem" -gt 0 ]; then
+            printf '%s[端口参考] 可用端口映射: 已建 %s / %s 个（剩余 %s 个）%s\n' \
+                "$C_CYAN" "$used_p" "$max_p" "$rem" "$C_RESET"
+        else
+            printf '%s[端口提醒] 节点数已达设定的可用端口映射上限 (%s / %s)，请确认面板仍有空余端口可映射！%s\n' \
+                "$C_YELLOW" "$used_p" "$max_p" "$C_RESET"
+        fi
+    fi
+}
+
+# Interactive prompt for max_conns with clear description & anti-footgun guard
+un_prompt_max_conns() {
+    local _cur="${1:-0}"
+    local _val=""
+    printf '\n%s[说明] 最大并发连接数 = 此节点同一时刻允许打开的连接总条数。%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s       注意：正常浏览一个网页或刷视频会同时开启 20~80 条连接，填 1 会导致打不开网页！%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s       个人日常建议 100~200，或填 0（不限制）；如只想限制“几个人同时用”，请看下一项。%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input _val "最大并发连接数（0=不限制，推荐 0 或 100）" "$_cur"
+    is_uint "$_val" || _val="0"
+    if [ "$_val" -ge 1 ] && [ "$_val" -le 15 ]; then
+        printf '%s[提醒] 你输入了 %s 条并发连接，数值过小会导致网页/视频频繁断流打不开！%s\n' "$C_YELLOW" "$_val" "$C_RESET"
+        if confirm_yn "是否改为 0（不限制并发连接数，仅用下一项限制在线设备/IP数）？" "y"; then
+            _val="0"
+        fi
+    fi
+    LSB_PROMPT_RES="$_val"
+}
+
+un_prompt_max_ips() {
+    local _cur="${1:-0}"
+    local _val=""
+    printf '\n%s[说明] 同时在线独立 IP 数 = 最多允许几个不同公网 IP（不同网络/设备/中转机）同时用此节点（防合租转卖）。%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s       示例：仅允许 1 台中转机拉流填 1~2；允许手机+电脑多地同时用填 3~5；填 0=不限制。%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input _val "最多允许同时在线的 IP 数（0=不限制）" "$_cur"
+    is_uint "$_val" || _val="0"
+    LSB_PROMPT_RES="$_val"
+}
+
+# Interactive add user; stores created user_id in global LSB_SELECTED_UID
 user_create_interactive() {
-    local out_var="${1:-}"
-    local uname note uid now
+    local uname note new_uid now
+    LSB_SELECTED_UID=""
     printf '\n%s--- 新增租户用户 ---%s\n' "$C_BOLD" "$C_RESET"
+    un_print_host_quota_hint
     prompt_input uname "请输入用户名（字母/数字/短横线，如 zhangsan）" ""
     uname="$(printf '%s' "$uname" | tr -cd 'A-Za-z0-9._-')"
     if [ -z "$uname" ]; then
@@ -118,54 +206,52 @@ user_create_interactive() {
     fi
 
     prompt_input note "仅本机可见备注（如 月付10元-微信xxx，可留空）" ""
-    uid="$(db_next_id users u_)"
+    new_uid="$(db_next_id users u_)"
     now="$(date +%s)"
 
     db_mutate \
-        --arg id "$uid" \
+        --arg id "$new_uid" \
         --arg name "$uname" \
         --arg note "$note" \
         --argjson now "$now" \
         '.users += [{id:$id, name:$name, local_note:$note, enabled:true, created_at:$now}]' || return 1
 
-    log_ok "已创建用户: ${uname} (${uid})"
-    if [ -n "$out_var" ]; then
-        eval "$out_var=\"\$uid\""
-    fi
+    log_ok "已创建用户: ${uname} (${new_uid})"
+    LSB_SELECTED_UID="$new_uid"
     return 0
 }
 
-# Select an existing user or create a new one; stores user_id in var $1
+# Select an existing user or create a new one; stores result in global LSB_SELECTED_UID
 user_select_or_create() {
-    local out_var="$1"
-    local cnt choice uid=""
+    local cnt choice found_uid="" first_uid
+    LSB_SELECTED_UID=""
     cnt="$(db_get '.users | length')"
     if [ "${cnt:-0}" -eq 0 ]; then
         log_info "当前尚无用户，先创建一个租户用户："
-        user_create_interactive "$out_var"
+        user_create_interactive
         return $?
     fi
 
     user_list_table
+    first_uid="$(db_get '.users[0].id // "u_001"')"
     printf '\n  %sN)%s 新建一个用户\n' "$C_GREEN" "$C_RESET"
-    prompt_input choice "请输入归属用户 ID（如 u_001）或输入 N 新建" "u_001"
+    prompt_input choice "请输入归属用户 ID（如 ${first_uid}）或用户名，输入 N 新建" "$first_uid"
     case "$choice" in
         n|N|new|NEW)
-            user_create_interactive "$out_var"
+            user_create_interactive
             return $?
             ;;
         *)
             if jq -e --arg id "$choice" '.users[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-                uid="$choice"
+                found_uid="$choice"
             else
-                # Also allow selecting by username
-                uid="$(jq -r --arg n "$choice" '.users[]? | select(.name == $n) | .id' "$LSB_DB_FILE" | head -n 1)"
+                found_uid="$(jq -r --arg n "$choice" '.users[]? | select(.name == $n) | .id' "$LSB_DB_FILE" | head -n 1)"
             fi
-            if [ -z "$uid" ]; then
+            if [ -z "$found_uid" ]; then
                 log_err "未找到用户: $choice"
                 return 1
             fi
-            eval "$out_var=\"\$uid\""
+            LSB_SELECTED_UID="$found_uid"
             return 0
             ;;
     esac
@@ -348,8 +434,15 @@ node_add_interactive() {
         return 1
     fi
 
+    un_print_host_port_hint
+
     local uid=""
-    user_select_or_create uid || return 1
+    user_select_or_create || return 1
+    uid="$LSB_SELECTED_UID"
+    if [ -z "$uid" ]; then
+        log_err "归属用户选择异常，请重试。"
+        return 1
+    fi
 
     proto_print_choices
     local pchoice="" proto="" opt=""
@@ -370,22 +463,30 @@ node_add_interactive() {
     if [ "$proto" = "vless-reality" ]; then
         prompt_input opt "Reality 伪装目标域名 (SNI)" "www.microsoft.com"
     elif [ "$proto" = "ss-2022" ]; then
-        printf '可选加密方式：\n'
-        printf '  1) 2022-blake3-aes-128-gcm (推荐，轻量高速)\n'
-        printf '  2) 2022-blake3-aes-256-gcm\n'
-        printf '  3) 2022-blake3-chacha20-poly1305 (无 AES-NI 硬件加速 CPU 推荐)\n'
+        printf '\n%s请选择 Shadowsocks 加密方式：%s\n' "$C_BOLD" "$C_RESET"
+        printf '  1) aes-128-gcm                    %s— 经典 AEAD（老客户端兼容）%s\n' "$C_CYAN" "$C_RESET"
+        printf '  2) aes-256-gcm                    %s— 经典 AEAD-256（兼容性极广）%s\n' "$C_CYAN" "$C_RESET"
+        printf '  3) chacha20-ietf-poly1305         %s— 经典 ChaCha20（无 AES-NI 硬件加速适用）%s\n' "$C_CYAN" "$C_RESET"
+        printf '  4) 2022-blake3-aes-128-gcm        %s— 新一代 SS-2022（16字节密钥，轻量高速）%s\n' "$C_CYAN" "$C_RESET"
+        printf '  5) 2022-blake3-aes-256-gcm        %s— 新一代 SS-2022 256位强加密（32字节密钥，推荐）%s\n' "$C_GREEN" "$C_RESET"
+        printf '  6) 2022-blake3-chacha20-poly1305  %s— 新一代 SS-2022 ChaCha20（32字节密钥，无 AES-NI 推荐）%s\n' "$C_CYAN" "$C_RESET"
         local mc=""
-        prompt_input mc "请选择加密方式 [1-3]" "1"
+        prompt_input mc "请选择加密方式 [1-6]" "5"
         case "$mc" in
-            2) opt="2022-blake3-aes-256-gcm" ;;
-            3) opt="2022-blake3-chacha20-poly1305" ;;
-            *) opt="2022-blake3-aes-128-gcm" ;;
+            1) opt="aes-128-gcm" ;;
+            2) opt="aes-256-gcm" ;;
+            3) opt="chacha20-ietf-poly1305" ;;
+            4) opt="2022-blake3-aes-128-gcm" ;;
+            5) opt="2022-blake3-aes-256-gcm" ;;
+            6) opt="2022-blake3-chacha20-poly1305" ;;
+            *) opt="2022-blake3-aes-256-gcm" ;;
         esac
     fi
 
     # High random port (20000-59999) + optional NAT external port
     local def_port lport pport
     def_port="$(os_pick_high_port)"
+    printf '\n%s[端口提示] %s%s\n' "$C_YELLOW" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
     prompt_input lport "容器监听端口（自动随机高位端口，可直接回车）" "$def_port"
     if ! is_valid_port "$lport"; then
         log_err "端口必须在 1-65535 之间。"
@@ -408,8 +509,10 @@ node_add_interactive() {
     def_pub="$(proto_default_prefix "$proto")-${pport}"
     prompt_input pub_name "对外节点名称（用于分享链接 #名称）" "$def_pub"
 
-    # Quota, billing mode, multiplier, monthly reset
-    local quota_gb="0" quota_bytes=0 bmode_c="1" bmode="both" mult="1.0" reset_day="0"
+    # Quota, billing mode, multiplier, monthly reset (with host quota & remaining budget display!)
+    local quota_gb="0" quota_bytes=0 bmode_c="1" bmode="both" mult="1.0" def_rday reset_day="0"
+    printf '\n'
+    un_print_host_quota_hint
     prompt_input quota_gb "流量上限 GB（输入 0 表示不限制，例如 100）" "0"
     if ! is_nonneg_float "$quota_gb"; then
         log_err "流量上限必须为非负数字。"
@@ -417,6 +520,7 @@ node_add_interactive() {
     fi
     quota_bytes="$(gb_to_bytes "$quota_gb")"
 
+    def_rday="$(db_get '.meta.host_reset_day // 0')"
     if [ "$quota_bytes" -gt 0 ]; then
         printf '计费方向：1) 双向计费(上行+下行)  2) 仅出站/下行计费\n'
         prompt_input bmode_c "请选择计费方向 [1-2]" "1"
@@ -425,25 +529,28 @@ node_add_interactive() {
         prompt_input mult "计费倍率（默认 1.0，例如 0.5 / 1.5 / 2.0）" "1.0"
         is_positive_float "$mult" || mult="1.0"
 
-        prompt_input reset_day "每月流量重置日（1-28，输入 0 表示不自动月结重置）" "0"
+        prompt_input reset_day "每月流量重置日（1-28，输入 0 表示不自动月结重置）" "$def_rday"
         if ! is_uint "$reset_day" || [ "$reset_day" -gt 28 ]; then
             reset_day="0"
         fi
     fi
 
-    # Speed limit, connection limit, online IP limit
+    # Speed limit, connection limit, online IP limit (with intuitive explanations!)
     local speed_mbps="0" max_conns="0" max_ips="0"
+    printf '\n'
+    un_print_host_bw_hint
     prompt_input speed_mbps "速率上限 Mbps（0 表示不限速，例如 50）" "0"
     is_uint "$speed_mbps" || speed_mbps="0"
 
-    prompt_input max_conns "最大并发连接数限制（0 表示不限制，例如 100）" "0"
-    is_uint "$max_conns" || max_conns="0"
+    un_prompt_max_conns "0"
+    max_conns="$LSB_PROMPT_RES"
 
-    prompt_input max_ips "最大同时在线独立 IP 数（防共享，0 表示不限制，例如 3）" "0"
-    is_uint "$max_ips" || max_ips="0"
+    un_prompt_max_ips "0"
+    max_ips="$LSB_PROMPT_RES"
 
     # Expiry date
     local exp_in="" exp_date=""
+    printf '\n'
     prompt_input exp_in "到期日（格式 YYYY-MM-DD 或 +30 表示30天后，直接回车=永久）" ""
     if [ -n "$exp_in" ]; then
         exp_date="$(un_parse_expire_input "$exp_in")" || {
@@ -524,9 +631,8 @@ node_add_interactive() {
         "$C_GREEN" "$C_RESET" "$nid" "$(proto_label "$proto")" "$lport" "$pport"
     [ -n "$local_note" ] && printf '%s仅本机备注: %s（未包含在下方链接中）%s\n' "$C_GRAY" "$local_note" "$C_RESET"
     printf '\n%s节点分享链接：%s\n%s\n\n' "$C_BOLD" "$C_RESET" "$uri"
-    if [ "$lport" != "$pport" ] || [ "$LSB_IS_LXC" -eq 1 ]; then
-        printf '%s提示：请确保在服务器供应商面板已将外网端口 %s 映射至本机端口 %s。%s\n' "$C_YELLOW" "$pport" "$lport" "$C_RESET"
-    fi
+    printf '%s[端口映射提醒] 外网端口 %s -> 内网端口 %s；%s%s\n' \
+        "$C_YELLOW" "$pport" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
 }
 
 # Interactive node detail & editing submenu
@@ -621,6 +727,7 @@ node_manage_single() {
                 ;;
             4)
                 local qgb qb bm_c bm nm nr
+                un_print_host_quota_hint
                 prompt_input qgb "新的流量上限 GB（0=不限）" "$(awk -v b="$qbytes" 'BEGIN{printf "%.2f", b/1073741824}')"
                 if is_nonneg_float "$qgb"; then
                     qb="$(gb_to_bytes "$qgb")"
@@ -641,6 +748,7 @@ node_manage_single() {
                 ;;
             5)
                 local nspd
+                un_print_host_bw_hint
                 prompt_input nspd "新的速率上限 Mbps（0=不限速）" "$spd"
                 if is_uint "$nspd"; then
                     db_mutate --arg id "$nid" --argjson s "$nspd" '(.nodes[] | select(.id == $id)).speed_limit_mbps = $s'
@@ -651,15 +759,13 @@ node_manage_single() {
                 ;;
             6)
                 local nmc nmi
-                prompt_input nmc "新的最大并发连接数（0=不限）" "$mconn"
-                prompt_input nmi "新的最大在线独立 IP 数（0=不限）" "$mip"
-                if is_uint "$nmc" && is_uint "$nmi"; then
-                    db_mutate --arg id "$nid" --argjson c "$nmc" --argjson i "$nmi" \
-                        '(.nodes[] | select(.id == $id)) |= (.max_conns = $c | .max_ips = $i)'
-                    engine_apply_all && log_ok "连接数与在线 IP 上限已更新。"
-                else
-                    log_err "请输入非负整数。"
-                fi
+                un_prompt_max_conns "$mconn"
+                nmc="$LSB_PROMPT_RES"
+                un_prompt_max_ips "$mip"
+                nmi="$LSB_PROMPT_RES"
+                db_mutate --arg id "$nid" --argjson c "$nmc" --argjson i "$nmi" \
+                    '(.nodes[] | select(.id == $id)) |= (.max_conns = $c | .max_ips = $i)'
+                engine_apply_all && log_ok "连接数与在线 IP 上限已更新。"
                 ;;
             7)
                 local nexp_in nexp
@@ -784,7 +890,7 @@ dashboard_show_oversell() {
     local sj
     sj="$(db_oversell_stats_json)"
 
-    local utot uen ntot nact ndis nexp nov unlim alloc host_q tup tdown tbill
+    local utot uen ntot nact ndis nexp nov unlim alloc host_q max_p hbw abw hrday tup tdown tbill
     utot="$(printf '%s' "$sj" | jq -r '.user_total')"
     uen="$(printf '%s' "$sj" | jq -r '.user_enabled')"
     ntot="$(printf '%s' "$sj" | jq -r '.node_total')"
@@ -795,6 +901,10 @@ dashboard_show_oversell() {
     unlim="$(printf '%s' "$sj" | jq -r '.unlimited_nodes')"
     alloc="$(printf '%s' "$sj" | jq -r '.allocated_quota_bytes')"
     host_q="$(printf '%s' "$sj" | jq -r '.host_monthly_quota_bytes')"
+    max_p="$(printf '%s' "$sj" | jq -r '.max_port_mappings')"
+    hbw="$(printf '%s' "$sj" | jq -r '.host_bandwidth_mbps')"
+    abw="$(printf '%s' "$sj" | jq -r '.allocated_speed_mbps')"
+    hrday="$(printf '%s' "$sj" | jq -r '.host_reset_day')"
     tup="$(printf '%s' "$sj" | jq -r '.total_up_bytes')"
     tdown="$(printf '%s' "$sj" | jq -r '.total_down_bytes')"
     tbill="$(printf '%s' "$sj" | jq -r '.total_billed_bytes')"
@@ -802,6 +912,15 @@ dashboard_show_oversell() {
     printf '\n%s=== 合租流量统计与超售分配看板（纯统计参考，不设自动总闸） ===%s\n' "$C_BOLD" "$C_RESET"
     printf '租户统计    : 启用 %s / 总计 %s 位\n' "$uen" "$utot"
     printf '节点状态    : 活跃 %s / 共 %s 条 (停用/异常:%s, 其中到期:%s, 超量:%s)\n' "$nact" "$ntot" "$ndis" "$nexp" "$nov"
+    if [ "${max_p:-0}" -gt 0 ]; then
+        local rem_p=$((max_p - ntot))
+        [ "$rem_p" -lt 0 ] && rem_p=0
+        printf '端口映射    : 已用 %s / 总可用 %s 个 (剩余 %s 个)\n' "$ntot" "$max_p" "$rem_p"
+    fi
+    if [ "${hbw:-0}" -gt 0 ]; then
+        printf '带宽情况    : 本机总带宽 %s Mbps | 节点限速合计 %s Mbps\n' "$hbw" "$abw"
+    fi
+    [ "${hrday:-0}" -gt 0 ] && printf '账单重置日  : 每月 %s 日\n' "$hrday"
     printf '整机实耗流量: ↑上行 %s  |  ↓下行 %s  |  计费合计 %s\n' "$(format_bytes "$tup")" "$(format_bytes "$tdown")" "$(format_bytes "$tbill")"
 
     if [ "$host_q" -gt 0 ]; then
@@ -809,10 +928,16 @@ dashboard_show_oversell() {
         oversell_pct="$(awk -v a="$alloc" -v h="$host_q" 'BEGIN{ printf "%.1f", (a * 100.0) / h }')"
         real_pct="$(awk -v u="$tbill" -v h="$host_q" 'BEGIN{ printf "%.1f", (u * 100.0) / h }')"
         printf '本机月参考额: %s\n' "$(format_bytes "$host_q")"
-        printf '已分配总配额: %s  (名义超售率: %s%%，另有 %s 条不限流量节点)\n' "$(format_bytes "$alloc")" "$oversell_pct" "$unlim"
+        if [ "$alloc" -le "$host_q" ]; then
+            printf '已分配总配额: %s  (剩余未分配: %s | 分配率 %s%%，另有 %s 条不限流量节点)\n' \
+                "$(format_bytes "$alloc")" "$(format_bytes $((host_q - alloc)))" "$oversell_pct" "$unlim"
+        else
+            printf '已分配总配额: %s  (%s已超售 %s | 名义超售率 %s%%%s，另有 %s 条不限流量节点)\n' \
+                "$(format_bytes "$alloc")" "$C_YELLOW" "$(format_bytes $((alloc - host_q)))" "$oversell_pct" "$C_RESET" "$unlim"
+        fi
         printf '实际整机进度: %s  (已消耗参考总额 %s%%)\n' "$(progress_bar "$tbill" "$host_q" 20)" "$real_pct"
     else
-        printf '本机月参考额: 未设置（可在菜单中填入商家月套餐 GB 以便自动计算超售率）\n'
+        printf '本机月参考额: 未设置（可在「系统与网络设置 -> 本机配置向导」中设置）\n'
         printf '已分配总配额: %s  (另有 %s 条不限流量节点)\n' "$(format_bytes "$alloc")" "$unlim"
     fi
 

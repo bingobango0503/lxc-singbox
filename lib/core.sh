@@ -3,7 +3,7 @@
 # Global constants, UI formatting, CJK alignment, validation, and locking.
 # Strictly POSIX sh compatible (Debian dash & Alpine BusyBox ash).
 
-LSB_VERSION="1.0.0"
+LSB_VERSION="1.1.0"
 LSB_REPO="${LSB_REPO:-bingobango0503/lxc-singbox}"
 LSB_BRANCH="${LSB_BRANCH:-main}"
 LSB_RAW_BASE="${LSB_RAW_BASE:-https://raw.githubusercontent.com/${LSB_REPO}/${LSB_BRANCH}}"
@@ -48,7 +48,9 @@ lsb_init_colors() {
         C_YELLOW="$(printf '\033[33m')"
         C_BLUE="$(printf '\033[34m')"
         C_CYAN="$(printf '\033[36m')"
-        C_GRAY="$(printf '\033[90m')"
+        # Avoid \033[90m (bright-black) which is nearly invisible on dark themes;
+        # use high-contrast cyan for secondary notes and dividers.
+        C_GRAY="$(printf '\033[36m')"
         C_BOLD="$(printf '\033[1m')"
     fi
 }
@@ -208,7 +210,8 @@ pad_right() {
         }
         pad = w - disp
         if (pad < 0) pad = 0
-        printf "%s%*s", out, pad, ""
+        printf "%s", out
+        for (k = 0; k < pad; k++) printf " "
     }'
 }
 

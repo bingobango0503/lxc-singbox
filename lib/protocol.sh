@@ -5,13 +5,27 @@
 
 proto_print_choices() {
     printf '\n%s请选择节点协议：%s\n' "$C_BOLD" "$C_RESET"
-    printf '  %s1)%s VLESS-Reality    %s— 免域名免证书，伪装知名大站 TLS 握手，抗封锁最强、通用性最好（推荐首选）%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-    printf '  %s2)%s Shadowsocks 2022 %s— 极简轻量 BLAKE3 加密，CPU/内存开销极低，最适合 65MB 极低配与中转拉流%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-    printf '  %s3)%s Hysteria2        %s— 基于 QUIC/UDP 暴力抗丢包，适合高延迟/晚高峰拥堵线路，支持协议原生限速%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-    printf '  %s4)%s TUIC v5          %s— 基于 QUIC/UDP + BBR 拥塞控制，低延迟多路复用，体验顺滑且开销低于 Hy2%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-    printf '  %s5)%s AnyTLS           %s— sing-box ≥1.12 新一代抗特征 TLS 隧道，自带填充混淆防主动探测%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-    printf '  %s6)%s Trojan           %s— 经典伪装 HTTPS 协议（TCP+TLS），几乎全平台客户端兼容，稳定成熟%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-    printf '  %s7)%s SOCKS5           %s— 用户名密码鉴权转发，零加解密开销，专用于海外中转机链式拉流（建议禁 CN 直连）%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
+    printf '  %s1)%s VLESS-Reality    %s— [仅需TCP] 免域名免证书，伪装知名大站 TLS 握手，抗封锁最强、通用性最好（推荐首选）%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s2)%s Shadowsocks      %s— [需TCP/UDP可选] 含经典 AEAD 与新一代 SS-2022 256位加密，极低内存/CPU开销，适合中转拉流%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s3)%s Hysteria2        %s— [必须UDP] 基于 QUIC/UDP 暴力抗丢包，适合高延迟/晚高峰拥堵线路，支持协议原生限速%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s4)%s TUIC v5          %s— [必须UDP] 基于 QUIC/UDP + BBR 拥塞控制，低延迟多路复用，体验顺滑且开销低于 Hy2%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s5)%s AnyTLS           %s— [仅需TCP] sing-box ≥1.12 新一代抗特征 TLS 隧道，自带填充混淆防主动探测%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s6)%s Trojan           %s— [仅需TCP] 经典伪装 HTTPS 协议（TCP+TLS），几乎全平台客户端兼容，稳定成熟%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf '  %s7)%s SOCKS5           %s— [需TCP/UDP可选] 账号密码鉴权转发，零加解密开销，专供海外中转机链式拉流（建议禁CN直连）%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+}
+
+proto_port_mapping_hint() {
+    case "$1" in
+        vless-reality|anytls|trojan)
+            printf '纯 TCP 协议：在供应商面板只需映射 TCP 端口即可（无需映射 UDP）。'
+            ;;
+        hysteria2|tuic)
+            printf '基于 QUIC/UDP：在供应商面板【必须映射 UDP 端口】（仅映射 TCP 将无法连接）。'
+            ;;
+        ss-2022|socks5)
+            printf 'TCP 必选、UDP 可选：只映射 TCP 即可正常浏览网页/视频；如需游戏/QUIC/语音等 UDP 转发可再映射 UDP。'
+            ;;
+    esac
 }
 
 proto_label() {
@@ -80,13 +94,23 @@ proto_gen_params_json() {
                 '{uuid:$uuid, private_key:$priv, public_key:$pub, short_id:$sid, sni:$sni, flow:"xtls-rprx-vision", fp:"chrome"}'
             ;;
         ss-2022)
-            local method="${opt:-2022-blake3-aes-128-gcm}"
-            local nbytes=16 pass
+            local method="${opt:-2022-blake3-aes-256-gcm}"
+            local pass
             case "$method" in
-                2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) nbytes=32 ;;
-                *) method="2022-blake3-aes-128-gcm"; nbytes=16 ;;
+                2022-blake3-aes-128-gcm)
+                    pass="$(proto_gen_b64_key 16)"
+                    ;;
+                2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305)
+                    pass="$(proto_gen_b64_key 32)"
+                    ;;
+                aes-128-gcm|aes-256-gcm|chacha20-ietf-poly1305)
+                    pass="$(rand_hex 16)"
+                    ;;
+                *)
+                    method="2022-blake3-aes-256-gcm"
+                    pass="$(proto_gen_b64_key 32)"
+                    ;;
             esac
-            pass="$(proto_gen_b64_key "$nbytes")"
             jq -n --arg m "$method" --arg p "$pass" '{method:$m, password:$p}'
             ;;
         hysteria2)
@@ -170,8 +194,16 @@ proto_build_uri() {
             local method pass userinfo
             method="$(printf '%s' "$node_json" | jq -r '.params.method')"
             pass="$(printf '%s' "$node_json" | jq -r '.params.password')"
-            # SIP022 standard URL-encoded userinfo for 2022-* ciphers
-            userinfo="$(url_encode "${method}:${pass}")"
+            case "$method" in
+                2022-*)
+                    # SIP022 standard URL-encoded userinfo for 2022-* ciphers
+                    userinfo="$(url_encode "${method}:${pass}")"
+                    ;;
+                *)
+                    # Classic AEAD SIP002 standard base64url (no padding)
+                    userinfo="$(b64_encode "${method}:${pass}" | tr '+/' '-_' | tr -d '=')"
+                    ;;
+            esac
             printf 'ss://%s@%s:%s#%s\n' "$userinfo" "$hfmt" "$pub_port" "$enc_name"
             ;;
         hysteria2)

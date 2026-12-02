@@ -12,8 +12,9 @@
   - **自适应 cgroup 内存档位**：自动读取容器 cgroup v1/v2 真实内存上限，动态写入 `GOMEMLIMIT` / `GOGC` / `GOMAXPROCS`，杜绝 Go 堆内存暴涨触发 OOM。
   - **零 GeoIP 进程内存占用**：代理内核不加载 30MB+ 的 `geoip.dat`/`geosite.dat`，全部 IP 拦截与计费下沉至内核态 `nftables`（仅 ~2MB 内核内存）。
   - **Alpine 原生一等支持**：优先拉取 `sing-box` 官方 `-musl` 二进制，完整适配 BusyBox `ash` 与 OpenRC `supervise-daemon`。
-- **7 大主流加密协议（交互选择时附中文特点介绍）**
-  - `VLESS-Reality`、`Shadowsocks 2022`、`Hysteria2`、`TUIC v5`、`AnyTLS`、`Trojan`、`SOCKS5`
+- **7 大主流加密协议（交互选择时附中文特点与端口映射提示）**
+  - `VLESS-Reality`、`Shadowsocks`（含经典 AEAD 及新一代 `2022-blake3-aes-256-gcm` 等全 6 种加密）、`Hysteria2`、`TUIC v5`、`AnyTLS`、`Trojan`、`SOCKS5`
+  - **首次启动配置向导**：引导一步步录入本机备注名、公网地址、可用端口映射数、总流量、总带宽、月结重置日与纯落地防护；后续创建节点/用户自动提示剩余未分配流量与剩余端口映射数。
   - 自动分配高位随机端口（`20000–59999`），同时支持设置 **外网 NAT 映射端口** 与自定义 **公网 IP / DDNS 域名**。
 - **3x-ui 风格合租用户与节点全生命周期管理**
   - **隐私双备注隔离**：每个用户与节点均可设置 **仅本机可见备注**（`chmod 600` 存于本地数据库），对外分享链接仅包含脱敏对外名称，绝不泄露租户私密备注。

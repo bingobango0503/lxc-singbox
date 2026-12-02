@@ -8,12 +8,21 @@ db_init() {
     chmod 700 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_BACKUP_DIR" 2>/dev/null || true
 
     if [ -f "$LSB_DB_FILE" ] && jq -e '.schema_version' "$LSB_DB_FILE" >/dev/null 2>&1; then
+        # Seamless schema migration for v1.1.0 meta fields & orphan user_id auto-repair
+        db_mutate '
+            .meta.server_name //= "" |
+            .meta.max_port_mappings //= 0 |
+            .meta.host_bandwidth_mbps //= 0 |
+            .meta.host_reset_day //= 0 |
+            .meta.initialized //= false
+        ' >/dev/null 2>&1 || true
         return 0
     fi
 
-    local now ram_mb ssh_ports_json
+    local now ram_mb ssh_ports_json host_name
     now="$(date +%s)"
     ram_mb="$(os_detect_ram_mb)"
+    host_name="$(hostname 2>/dev/null || echo "lxc-node")"
     ssh_ports_json="$(printf '%s\n' $(os_detect_ssh_ports) | jq -R 'tonumber' | jq -s '.')"
     [ -z "$ssh_ports_json" ] && ssh_ports_json='[22]'
 
@@ -23,18 +32,24 @@ db_init() {
     jq -n \
         --argjson now "$now" \
         --argjson ram "$ram_mb" \
+        --arg hname "$host_name" \
         --arg log_level "$default_log" \
         --argjson ssh_ports "$ssh_ports_json" \
         '{
             schema_version: 1,
             meta: {
+                server_name: $hname,
                 public_host: "",
                 ipv4: "",
                 ipv6: "",
                 outbound_strategy: "auto",
                 ram_profile: "auto",
                 ram_mb: $ram,
+                max_port_mappings: 0,
                 host_monthly_quota_gb: 0,
+                host_bandwidth_mbps: 0,
+                host_reset_day: 0,
+                initialized: false,
                 log_level: $log_level,
                 created_at: $now
             },
@@ -51,6 +66,21 @@ db_init() {
             users: [],
             nodes: []
         }' | atomic_write_file "$LSB_DB_FILE" 600
+}
+
+# Repair any legacy orphan node with empty user_id if a user exists (returns 0 if repaired, 1 if clean)
+db_repair_orphan_nodes() {
+    [ ! -f "$LSB_DB_FILE" ] && return 1
+    local orphan_cnt first_uid
+    orphan_cnt="$(jq -r '[.nodes[]? | select((.user_id // "") == "")] | length' "$LSB_DB_FILE" 2>/dev/null || echo 0)"
+    [ "${orphan_cnt:-0}" -eq 0 ] && return 1
+    first_uid="$(jq -r '.users[0]?.id // empty' "$LSB_DB_FILE" 2>/dev/null || true)"
+    [ -z "$first_uid" ] && return 1
+    db_mutate --arg uid "$first_uid" '
+        .nodes = [.nodes[] | if (.user_id // "") == "" then .user_id = $uid else . end]
+    ' >/dev/null 2>&1 || return 1
+    log_warn "检测到 ${orphan_cnt} 条历史节点缺少归属用户 ID，已自动关联到 ${first_uid}。"
+    return 0
 }
 
 # Read-only jq query against db.json
@@ -142,6 +172,10 @@ db_oversell_stats_json() {
             unlimited_nodes: ([.nodes[] | select((.quota_bytes // 0) <= 0)] | length),
             allocated_quota_bytes: ([.nodes[] | select((.quota_bytes // 0) > 0) | .quota_bytes] | add // 0),
             host_monthly_quota_bytes: (((.meta.host_monthly_quota_gb // 0) * 1073741824) | floor),
+            max_port_mappings: (.meta.max_port_mappings // 0),
+            host_bandwidth_mbps: (.meta.host_bandwidth_mbps // 0),
+            allocated_speed_mbps: ([.nodes[] | (.speed_limit_mbps // 0)] | add // 0),
+            host_reset_day: (.meta.host_reset_day // 0),
             total_up_bytes: ([.nodes[] | (.used_up_bytes // 0)] | add // 0),
             total_down_bytes: ([.nodes[] | (.used_down_bytes // 0)] | add // 0),
             total_billed_bytes: ([.nodes[] | billed] | add // 0 | floor)

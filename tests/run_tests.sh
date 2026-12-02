@@ -89,6 +89,8 @@ assert_eq "$(format_bytes 0)" "0 B" "format_bytes 0"
 assert_eq "$(format_bytes 1073741824)" "1.00 GB" "format_bytes 1 GiB"
 assert_eq "$(gb_to_bytes 100)" "107374182400" "gb_to_bytes 100"
 assert_eq "$(b64_encode "user:pass")" "dXNlcjpwYXNz" "b64_encode without line wrap"
+assert_eq "$(pad_right "用户ID" 8)" "用户ID  " "pad_right CJK works without %*s (mawk/BusyBox 1.37 safe)"
+assert_eq "$(pad_right "abc" 6)" "abc   " "pad_right ASCII works cleanly"
 assert_contains "$(url_encode "中文 节点:1")" "%20" "url_encode encodes space & UTF-8"
 assert_not_contains "$(url_encode "a+b:c/d")" ":" "url_encode escapes colon"
 is_valid_date "2026-02-28" && ok "is_valid_date accepts 2026-02-28" || fail "is_valid_date 2026-02-28"
@@ -186,6 +188,24 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     # Test IPv6 bracket formatting in URI
     uri_v6="$(proto_build_uri "n_001" "2001:db8::10")"
     assert_contains "$uri_v6" "@[2001:db8::10]:40001" "IPv6 host properly wrapped in brackets"
+
+    # Test classic AEAD Shadowsocks (aes-256-gcm) + SS-2022 256-bit (default) + orphan repair + UI tables
+    ss_aead="$(proto_gen_params_json "ss-2022" "aes-256-gcm")"
+    assert_contains "$ss_aead" "aes-256-gcm" "SS classic AEAD aes-256-gcm generated"
+    ss_256="$(proto_gen_params_json "ss-2022" "2022-blake3-aes-256-gcm")"
+    assert_contains "$ss_256" "2022-blake3-aes-256-gcm" "SS-2022 256-bit generated"
+    db_mutate --argjson p "$ss_aead" '.nodes += [{id:"n_008", user_id:"", protocol:"ss-2022", listen_port:30099, public_port:30099, public_name:"SS-AEAD", local_note:"orphan", enabled:true, status:"active", status_reason:"", created_at:1, expire_date:"", reset_day:0, last_reset_ym:"2026-12", quota_bytes:0, billing_mode:"both", rate_multiplier:1.0, used_up_bytes:0, used_down_bytes:0, last_kernel_up:0, last_kernel_down:0, speed_limit_mbps:0, max_conns:0, max_ips:0, params:$p}]'
+    db_repair_orphan_nodes && ok "db_repair_orphan_nodes auto-repairs empty user_id" || fail "db_repair_orphan_nodes"
+    assert_eq "$(db_get '.nodes[] | select(.id == "n_008") | .user_id')" "u_001" "Orphan node user_id repaired to u_001"
+    engine_render_config && ok "sing-box check passes with classic AEAD + SS-2022 256-bit" || fail "sing-box check with AEAD SS"
+    uri_aead="$(proto_build_uri "n_008")"
+    assert_contains "$uri_aead" "ss://" "Classic AEAD SS URI generated cleanly"
+    assert_not_contains "$uri_aead" "aes-256-gcm%3A" "Classic AEAD SS URI uses base64url, not SIP022 URL-encoding"
+    db_mutate '.nodes = [.nodes[] | select(.id != "n_008")]'
+    user_list_table >/dev/null && ok "user_list_table renders with 0 awk errors" || fail "user_list_table error"
+    node_list_table >/dev/null && ok "node_list_table renders with 0 awk errors" || fail "node_list_table error"
+    dashboard_show_oversell >/dev/null && ok "dashboard_show_oversell renders cleanly" || fail "dashboard_show_oversell error"
+    un_print_host_quota_hint >/dev/null && ok "un_print_host_quota_hint renders cleanly" || fail "un_print_host_quota_hint error"
 else
     fail "TEST_SINGBOX_BIN not provided/executable; skipping live sing-box check"
 fi

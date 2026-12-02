@@ -69,6 +69,9 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 db_init
+if db_repair_orphan_nodes; then
+    engine_apply_all >/dev/null 2>&1 || true
+fi
 
 # Re-attach tty if launched via piped shell
 if [ ! -t 0 ] && [ -r /dev/tty ]; then

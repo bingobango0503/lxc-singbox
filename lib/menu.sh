@@ -3,7 +3,7 @@
 # Clean, human-friendly interactive menu system launched via `lsb`.
 
 menu_header() {
-    local ver pid rss ram_tot ram_used cn_mode nact ntot host fw_st
+    local ver pid rss ram_tot ram_used cn_mode nact ntot host fw_st sname max_p hq_gb hbw
     ver="$(engine_current_version 2>/dev/null || echo "未安装")"
     pid="$(os_find_singbox_pid 2>/dev/null || true)"
     ram_tot="$(os_detect_ram_mb)"
@@ -19,23 +19,145 @@ menu_header() {
     case "$cn_mode" in
         blacklist) cn_mode="${C_GREEN}屏蔽CN直连(黑名单)${C_RESET}" ;;
         whitelist) cn_mode="${C_YELLOW}仅限白名单中转${C_RESET}" ;;
-        *)         cn_mode="${C_GRAY}关闭${C_RESET}" ;;
+        *)         cn_mode="${C_YELLOW}关闭（允许直连）${C_RESET}" ;;
     esac
 
+    sname="$(db_get '.meta.server_name // ""' 2>/dev/null || true)"
     ntot="$(db_get '.nodes | length' 2>/dev/null || echo 0)"
     nact="$(db_get '[.nodes[]? | select(.enabled == true and (.status // "active") == "active")] | length' 2>/dev/null || echo 0)"
+    max_p="$(db_get '.meta.max_port_mappings // 0' 2>/dev/null || echo 0)"
+    hq_gb="$(db_get '.meta.host_monthly_quota_gb // 0' 2>/dev/null || echo 0)"
+    hbw="$(db_get '.meta.host_bandwidth_mbps // 0' 2>/dev/null || echo 0)"
     host="$(db_effective_host 2>/dev/null || echo "未设置")"
     fw_probe_caps 0
     fw_st="$FW_BACKEND"
 
+    local port_info="${nact}/${ntot}"
+    if [ "${max_p:-0}" -gt 0 ]; then
+        local rem_p=$((max_p - ntot))
+        [ "$rem_p" -lt 0 ] && rem_p=0
+        port_info="活跃 ${nact}/${ntot} (端口映射剩余 ${rem_p}/${max_p})"
+    fi
+
     printf '\n'
     hr
-    printf '%s  lxc-singbox (lsb) v%s  |  极致轻量 LXC 合租节点管理%s\n' "$C_BOLD" "$LSB_VERSION" "$C_RESET"
+    printf '%s  lxc-singbox (lsb) v%s%s  |  极致轻量 LXC 合租节点管理\n' \
+        "$C_BOLD" "$LSB_VERSION" "${sname:+  [${sname}]}$C_RESET"
     hr
     printf '  系统: %s (%s/%s)   容器内存: %s / %s MB   防火墙: %s\n' "$LSB_OS" "$LSB_ARCH" "$LSB_INIT" "$ram_used" "$ram_tot" "$fw_st"
-    printf '  内核: sing-box %s [%b]   节点: 活跃 %s/%s   对外地址: %s\n' "$ver" "$pid" "$nact" "$ntot" "$host"
+    printf '  内核: sing-box %s [%b]   对外地址: %s\n' "$ver" "$pid" "$host"
+    printf '  节点: %s   总流量: %s   总带宽: %s\n' \
+        "$port_info" \
+        "$( [ "$(awk -v g="$hq_gb" 'BEGIN{print (g>0?1:0)}')" = "1" ] && echo "${hq_gb}GB" || echo "未设" )" \
+        "$( [ "${hbw:-0}" -gt 0 ] && echo "${hbw}Mbps" || echo "未设" )"
     printf '  落地防护: %b\n' "$cn_mode"
     hr
+}
+
+# First-run interactive server configuration wizard (also re-runnable anytime from System menu)
+menu_first_run_wizard() {
+    local is_rerun="${1:-0}"
+    printf '\n'
+    hr
+    if [ "$is_rerun" = "1" ]; then
+        printf '%s  本机基础信息配置向导%s\n' "$C_BOLD" "$C_RESET"
+    else
+        printf '%s  欢迎使用 lxc-singbox！首次启动本机配置向导%s\n' "$C_BOLD" "$C_RESET"
+        printf '  按步骤设置本机情况后，创建节点时将自动显示剩余流量、端口映射数与默认重置日。\n'
+        printf '  （所有项目均可直接回车使用默认值，后续随时可在「5. 系统与网络设置」修改）\n'
+    fi
+    hr
+
+    local cur_name cur_host cur_v4 cur_v6 cur_maxp cur_qgb cur_bw cur_rday cur_cn
+    cur_name="$(db_get '.meta.server_name // ""')"
+    [ -z "$cur_name" ] && cur_name="$(hostname 2>/dev/null || echo "lxc-node")"
+    cur_host="$(db_get '.meta.public_host // ""')"
+    cur_v4="$(db_get '.meta.ipv4 // ""')"
+    cur_v6="$(db_get '.meta.ipv6 // ""')"
+    cur_maxp="$(db_get '.meta.max_port_mappings // 0')"
+    cur_qgb="$(db_get '.meta.host_monthly_quota_gb // 0')"
+    cur_bw="$(db_get '.meta.host_bandwidth_mbps // 0')"
+    cur_rday="$(db_get '.meta.host_reset_day // 0')"
+    cur_cn="$(db_get '.security.cn_block_mode // "off"')"
+
+    # Refresh public IP if missing
+    if [ -z "$cur_v4" ] && [ -z "$cur_v6" ]; then
+        log_info "正在探测本机公网 IP..."
+        cur_v4="$(os_detect_ipv4 2>/dev/null || true)"
+        cur_v6="$(os_detect_ipv6 2>/dev/null || true)"
+        db_mutate --arg v4 "$cur_v4" --arg v6 "$cur_v6" '.meta.ipv4 = $v4 | .meta.ipv6 = $v6' >/dev/null 2>&1 || true
+    fi
+
+    local new_name new_host new_maxp new_qgb new_bw new_rday
+    printf '\n%s[步骤 1/7] 本机名称标识（仅本机展示用，如 LA-NTT-9929）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_name "本机名称" "$cur_name"
+
+    printf '\n%s[步骤 2/7] 对外连接地址（自动探测 IPv4=%s | IPv6=%s）%s\n' "$C_CYAN" "${cur_v4:-无}" "${cur_v6:-无}" "$C_RESET"
+    prompt_input new_host "自定义对外域名或共享 NAT IP（直接回车使用探测 IP）" "$cur_host"
+
+    printf '\n%s[步骤 3/7] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_maxp "剩余可用端口映射数量" "$cur_maxp"
+    is_uint "$new_maxp" || new_maxp="0"
+
+    printf '\n%s[步骤 4/7] 本机月总流量套餐 GB（仅用于展示剩余未分配流量与超售率，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_qgb "服务器月总流量 (GB)" "$cur_qgb"
+    is_nonneg_float "$new_qgb" || new_qgb="0"
+
+    printf '\n%s[步骤 5/7] 本机总带宽 Mbps（如 500、1000，创建节点限速时作为参考，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_bw "服务器总带宽 (Mbps)" "$cur_bw"
+    is_uint "$new_bw" || new_bw="0"
+
+    printf '\n%s[步骤 6/7] 本机账单每月流量重置日（1-28，创建节点时自动作为默认重置日，0=不设置）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_rday "流量重置日期 (1-28)" "$cur_rday"
+    if ! is_uint "$new_rday" || [ "$new_rday" -gt 28 ]; then
+        new_rday="0"
+    fi
+
+    db_mutate \
+        --arg sn "$new_name" \
+        --arg ph "$new_host" \
+        --argjson mp "$new_maxp" \
+        --argjson qg "$new_qgb" \
+        --argjson bw "$new_bw" \
+        --argjson rd "$new_rday" \
+        '.meta.server_name = $sn | .meta.public_host = $ph | .meta.max_port_mappings = $mp | .meta.host_monthly_quota_gb = $qg | .meta.host_bandwidth_mbps = $bw | .meta.host_reset_day = $rd | .meta.initialized = true'
+
+    printf '\n%s[步骤 7/7] 纯落地防直连保护（屏蔽中国大陆 IPv4+IPv6 直连代理端口，自动保护 SSH）%s\n' "$C_CYAN" "$C_RESET"
+    local cn_def="y"
+    [ "$cur_cn" = "off" ] && [ "$is_rerun" = "1" ] && cn_def="n"
+    if confirm_yn "是否立即开启「屏蔽中国 IP 直连 (黑名单)」纯落地防护？" "$cn_def"; then
+        if [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
+            fw_update_cn_lists || log_warn "拉取 CN IP 列表失败，可稍后在「4. 纯落地防直连」中重试。"
+        fi
+        if [ -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
+            db_mutate '.security.cn_block_mode = "blacklist"'
+            if confirm_yn "是否现在添加放行的白名单 IP（如你的中转机或个人固定 IP）？" "n"; then
+                local wip=""
+                prompt_input wip "输入白名单 IP 或 CIDR（多个用空格分隔，回车跳过）" ""
+                for _ip in $wip; do
+                    if is_valid_ip_or_cidr "$_ip"; then
+                        db_mutate --arg ip "$_ip" '.security.whitelist_ips = ((.security.whitelist_ips + [$ip]) | unique)'
+                        log_ok "已添加白名单: $_ip"
+                    else
+                        log_warn "忽略无效 IP: $_ip"
+                    fi
+                done
+            fi
+            fw_apply && log_ok "已开启「屏蔽中国 IP 直连」落地防护！"
+        fi
+    else
+        if [ "$is_rerun" = "1" ] && [ "$cur_cn" != "off" ]; then
+            if confirm_yn "当前已开启落地防护 (${cur_cn})，是否保持原样？" "y"; then
+                :
+            else
+                db_mutate '.security.cn_block_mode = "off"'
+                fw_apply || true
+            fi
+        fi
+    fi
+
+    log_ok "本机基础配置已保存！"
+    press_any_key
 }
 
 # Submenu 1: Node Management
@@ -275,8 +397,9 @@ menu_system() {
         printf '  2) 重新自动探测本机公网 IPv4 / IPv6\n'
         printf '  3) 修改出站 IP 优先级（auto / ipv4_only / ipv6_only / prefer_ipv4 / prefer_ipv6）\n'
         printf '  4) 修改 sing-box 日志级别（disabled / error / warn / info）\n'
-        printf '  5) 执行 LXC 温和网络参数优化（自动跳过容器只读项）\n'
+        printf '  5) 执行 LXC 温和网络参数优化（降低握手延迟/防空闲降速，自动跳过容器只读项）\n'
         printf '  6) 重新探测容器防火墙内核能力\n'
+        printf '  7) 重新运行本机初始化配置向导（端口数/总流量/总带宽/重置日/落地防护）\n'
         printf '  0) 返回主菜单\n'
 
         local ch=""
@@ -333,6 +456,7 @@ menu_system() {
                 log_ok "当前防火墙能力: $(fw_cap_summary)"
                 press_any_key
                 ;;
+            7) menu_first_run_wizard 1 ;;
             0) return 0 ;;
         esac
     done
@@ -529,16 +653,21 @@ menu_maintenance() {
 
 # Main interactive loop launched by `lsb`
 menu_main() {
+    # Run first-time host setup wizard automatically once
+    if [ "$(db_get '.meta.initialized // false' 2>/dev/null || echo "false")" != "true" ]; then
+        menu_first_run_wizard 0
+    fi
+
     while true; do
         menu_header
-        printf '  %s1)%s 节点管理            %s— 新增 7 种主流协议 / 编辑限额 / 导出链接 / 二维码%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s2)%s 用户管理            %s— 租户列表 / 隐私备注 / 启停联动 / 批量导出链接%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s3)%s 流量与超售看板      %s— 实时流量统计 / 超售分配占比 / 在线客户端 IP%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s4)%s 纯落地防直连与安全  %s— 屏蔽中国 IP 直连 / 中转白名单 / 出站防滥用%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s5)%s 系统与网络设置      %s— 公网 IP 与 DDNS / 出站策略 / 日志 / LXC 优化%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s6)%s 备份与换鸡迁移      %s— 一键打包备份 / 异机恢复无缝续命%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s7)%s 内核与脚本维护      %s— 状态 / 重启 / 更新 / 卸载内核 / 彻底卸载%s\n' "$C_GREEN" "$C_RESET" "$C_GRAY" "$C_RESET"
-        printf '  %s0)%s 退出菜单\n' "$C_GRAY" "$C_RESET"
+        printf '  %s1)%s 节点管理            %s— 新增 7 种主流协议 / 编辑限额 / 导出链接 / 二维码%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s2)%s 用户管理            %s— 租户列表 / 隐私备注 / 启停联动 / 批量导出链接%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s3)%s 流量与超售看板      %s— 实时流量统计 / 超售分配占比 / 在线客户端 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s4)%s 纯落地防直连与安全  %s— 屏蔽中国 IP 直连 / 中转白名单 / 出站防滥用%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s5)%s 系统与网络设置      %s— 本机向导 / 公网 IP / 出站策略 / 日志 / LXC 优化%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s6)%s 备份与换鸡迁移      %s— 一键打包备份 / 异机恢复无缝续命%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s7)%s 内核与脚本维护      %s— 状态 / 重启 / 更新 / 卸载内核 / 彻底卸载%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s0)%s 退出菜单\n' "$C_YELLOW" "$C_RESET"
         hr
 
         local ch=""
