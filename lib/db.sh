@@ -14,6 +14,7 @@ db_init() {
             .meta.max_port_mappings //= 0 |
             .meta.host_bandwidth_mbps //= 0 |
             .meta.host_reset_day //= 0 |
+            .meta.lxc_tcp_tune //= false |
             .meta.initialized //= false
         ' >/dev/null 2>&1 || true
         return 0
@@ -49,6 +50,7 @@ db_init() {
                 host_monthly_quota_gb: 0,
                 host_bandwidth_mbps: 0,
                 host_reset_day: 0,
+                lxc_tcp_tune: false,
                 initialized: false,
                 log_level: $log_level,
                 created_at: $now

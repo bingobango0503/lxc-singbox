@@ -181,9 +181,10 @@ un_prompt_max_conns() {
 un_prompt_max_ips() {
     local _cur="${1:-0}"
     local _val=""
-    printf '\n%s[说明] 同时在线独立 IP 数 = 最多允许几个不同公网 IP（不同网络/设备/中转机）同时用此节点（防合租转卖）。%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s       示例：仅允许 1 台中转机拉流填 1~2；允许手机+电脑多地同时用填 3~5；填 0=不限制。%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input _val "最多允许同时在线的 IP 数（0=不限制）" "$_cur"
+    printf '\n%s[说明] 同时在线独立 IP 数（仅针对「当前这一条节点」独立生效，绝不影响机主或其他租户的节点！）%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s       原理：在内核实时限制同一时刻最多几个不同公网 IP 连接此节点端口，超出的第 N+1 个 IP 秒级丢包拦截；%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s             原设备断开或切 WiFi/5G 后约 45 秒自动释放名额。填 1=防多人共用，填 0=不限制。%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input _val "当前节点最多允许同时在线的独立 IP 数（0=不限制）" "$_cur"
     is_uint "$_val" || _val="0"
     LSB_PROMPT_RES="$_val"
 }

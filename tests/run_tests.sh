@@ -226,19 +226,29 @@ nft_out="$(fw_render_nft_ruleset)"
 assert_not_contains "$nft_out" "flush ruleset" "nftables NEVER flushes host ruleset"
 assert_contains "$nft_out" "flush table inet lsb" "nftables flushes ONLY owned table inet lsb"
 assert_contains "$nft_out" "tcp dport { 22, 2222 } accept" "nftables protects SSH ports before proxy rules"
-assert_contains "$nft_out" "ip saddr != @whitelist_v4 ip saddr @cn_v4 drop" "nftables blocks CN IPv4 while honoring whitelist"
-assert_contains "$nft_out" "ip6 saddr != @whitelist_v6 ip6 saddr @cn_v6 drop" "nftables blocks CN IPv6 while honoring whitelist"
+assert_contains "$nft_out" "chain cn_check {" "nftables emits isolated cn_check chain (avoids duplicate ip saddr)"
+assert_contains "$nft_out" "ip saddr @whitelist_v4 return" "cn_check honors IPv4 whitelist cleanly via return"
+assert_contains "$nft_out" "ip saddr @cn_v4 drop" "cn_check blocks CN IPv4"
+assert_contains "$nft_out" "ip6 saddr @cn_v6 drop" "cn_check blocks CN IPv6"
+assert_contains "$nft_out" "tcp dport 30001 jump cn_check" "proxy port jumps to cn_check"
 assert_contains "$nft_out" "counter name \"cnt_n_001_in\"" "nftables emits per-node input counter"
 assert_contains "$nft_out" "quota name \"q_n_001\" drop" "nftables emits per-node hard quota"
 assert_contains "$nft_out" "limit rate over 6250 kbytes/second" "nftables emits 50Mbps (6250 KB/s) rate limit"
 assert_contains "$nft_out" "limit rate over 6900 kbytes/second" "nftables gives Hysteria2 +10% headroom (6900 KB/s)"
 assert_contains "$nft_out" "ct state new ct count over 100 drop" "nftables emits concurrent connection limit"
+assert_contains "$nft_out" "set ips4_n_001 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "nftables sizes dynamic IP slot set to exact max_ips"
+assert_contains "$nft_out" "chain ipchk_n_001 {" "nftables emits dedicated per-node ipchk chain"
+assert_contains "$nft_out" "meta l4proto tcp ct state new update @ips4_n_001 { ip saddr timeout 10s }" "nftables emits 10s anti-scanner TCP SYN slot update"
+assert_contains "$nft_out" "meta l4proto tcp ct state established,related update @ips4_n_001 { ip saddr timeout 45s }" "nftables emits 45s rolling slot refresh on active TCP"
+assert_contains "$nft_out" "ip saddr != @ips4_n_001 drop" "nftables drops extra IPs immediately at 0ms when set is full"
+assert_contains "$nft_out" "set ips4_n_002 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "each node has its own isolated IP slot set"
 assert_contains "$nft_out" "quota q_n_007 { over 0 bytes }" "disabled node gets over 0 bytes hard block"
 
 # Whitelist-only mode check
 db_mutate '.security.cn_block_mode = "whitelist"'
 nft_wl="$(fw_render_nft_ruleset)"
-assert_contains "$nft_wl" "ip saddr != @whitelist_v4 drop" "whitelist mode drops non-whitelisted IPv4"
+assert_contains "$nft_wl" "chain wl_check {" "whitelist mode emits dedicated wl_check chain"
+assert_contains "$nft_wl" "tcp dport 30001 jump wl_check" "whitelist mode jumps proxy port to wl_check"
 
 printf '\n=== [6/7] Quota Accounting, Reboot Delta, Monthly Reset, Expiry & Oversell ===\n'
 # Mock fw_read_counters_json for deterministic delta testing

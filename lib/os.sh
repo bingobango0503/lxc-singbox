@@ -533,7 +533,9 @@ os_find_singbox_pid() {
 
 # LXC-safe mild TCP tuning: probes writability, explains each parameter clearly,
 # never touches swap/kernel, and caps buffers proportionally for small LXC RAM.
+# Pass quiet=1 for silent boot-time restore.
 os_apply_lxc_safe_tuning() {
+    local quiet="${1:-0}"
     local ram_mb rmem_max
     ram_mb="$(os_detect_ram_mb)"
     # Proportional modest buffer cap (512KB on 65MB LXC, 1MB on 128MB, 2MB on 256MB+)
@@ -545,11 +547,13 @@ os_apply_lxc_safe_tuning() {
         rmem_max=2097152
     fi
 
-    printf '\n%s=== LXC 温和网络参数优化 ===%s\n' "$C_BOLD" "$C_RESET"
-    printf '作用：针对 LXC 容器共享宿主机内核的特点，在不换内核、不爆内存的前提下，\n'
-    printf '      温和优化跨境连接延迟与防空闲降速；宿主机锁定的只读参数会自动安全跳过。\n\n'
+    if [ "$quiet" != "1" ]; then
+        printf '\n%s=== LXC 温和网络参数优化 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '作用：针对 LXC 容器共享宿主机内核的特点，在不换内核、不爆内存的前提下，\n'
+        printf '      温和优化跨境连接延迟与防空闲降速；宿主机锁定的只读参数会自动安全跳过。\n\n'
+    fi
 
-    local applied=0 skipped=0 key val desc path
+    local applied=0 skipped=0 kv key val desc path item
     for item in \
         "net.ipv4.tcp_slow_start_after_idle=0|空闲后不回落慢启动（恢复打开网页/代理更快）" \
         "net.ipv4.tcp_mtu_probing=1|开启路径 MTU 自动探测（减少跨境丢包/黑洞卡顿）" \
@@ -564,14 +568,19 @@ os_apply_lxc_safe_tuning() {
         path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
         if [ -w "$path" ] && sysctl -qw "${key}=${val}" 2>/dev/null; then
             applied=$((applied + 1))
-            printf '  %s[已生效]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
+            [ "$quiet" != "1" ] && printf '  %s[已生效]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
         else
             skipped=$((skipped + 1))
-            printf '  %s[已跳过]%s   %s  — 宿主机只读锁定（属 LXC 正常现象）\n' "$C_YELLOW" "$C_RESET" "$key"
+            [ "$quiet" != "1" ] && printf '  %s[已跳过]%s   %s  — 宿主机只读锁定（属 LXC 正常现象）\n' "$C_YELLOW" "$C_RESET" "$key"
         fi
     done
-    printf '\n'
-    log_ok "探测完成：已生效 ${applied} 项，宿主机只读跳过 ${skipped} 项。"
+    if [ "$quiet" != "1" ]; then
+        printf '\n'
+        log_ok "探测完成：已生效 ${applied} 项，宿主机只读跳过 ${skipped} 项（已记录，重启后自动生效）。"
+        if [ -f "$LSB_DB_FILE" ] && command -v jq >/dev/null 2>&1; then
+            db_mutate '.meta.lxc_tcp_tune = true' >/dev/null 2>&1 || true
+        fi
+    fi
 }
 
 # Setup periodic cron job (5-minute quota/expiry sync) & boot restore

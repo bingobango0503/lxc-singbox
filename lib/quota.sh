@@ -112,37 +112,10 @@ EOF
     return 0
 }
 
-# Patrol active online IP counts for nodes with max_ips > 0
+# Real-time IP slot limiting is enforced directly in kernel nftables (`size N` dynamic sets).
+# Keep this hook as a safe no-op for backward compatibility.
 quota_patrol_online_ips() {
-    [ ! -f "$LSB_DB_FILE" ] && return 0
-    local rows nid port max_ips ips cnt idx ip
-    rows="$(jq -r '
-        (.users | map({(.id): (.enabled == true)}) | add // {}) as $umap |
-        .nodes[]? |
-        select(.enabled == true and (.status // "active") == "active" and ($umap[.user_id] // false) and (.max_ips // 0) > 0) |
-        "\(.id)\t\(.listen_port)\t\(.max_ips)"
-    ' "$LSB_DB_FILE")"
-
-    while IFS='	' read -r nid port max_ips; do
-        [ -z "$nid" ] && continue
-        ips="$(fw_list_node_online_ips "$nid" "$port")"
-        [ -z "$ips" ] && continue
-        cnt="$(printf '%s\n' "$ips" | wc -l | tr -d ' ')"
-        if is_uint "$cnt" && [ "$cnt" -gt "$max_ips" ]; then
-            idx=0
-            while IFS= read -r ip; do
-                [ -z "$ip" ] && continue
-                idx=$((idx + 1))
-                if [ "$idx" -gt "$max_ips" ]; then
-                    fw_temp_ban_node_ip "$nid" "$ip"
-                fi
-            done <<EOF2
-$ips
-EOF2
-        fi
-    done <<EOF
-$rows
-EOF
+    return 0
 }
 
 # Entrypoint for periodic 5-minute cron task (`lsb __cron`)
@@ -191,6 +164,9 @@ quota_run_boot() {
     trap 'lsb_lock_release' EXIT INT TERM
 
     os_detect
+    if [ "$(db_get '.meta.lxc_tcp_tune // false' 2>/dev/null || echo "false")" = "true" ]; then
+        os_apply_lxc_safe_tuning 1 || true
+    fi
     fw_probe_caps 1
     # After reboot, kernel counters start at 0 while db.json holds persisted totals
     db_mutate '.nodes = [.nodes[] | .last_kernel_up = 0 | .last_kernel_down = 0]' >/dev/null 2>&1 || true

@@ -89,25 +89,25 @@ menu_first_run_wizard() {
     fi
 
     local new_name new_host new_maxp new_qgb new_bw new_rday
-    printf '\n%s[步骤 1/7] 本机名称标识（仅本机展示用，如 LA-NTT-9929）%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s[步骤 1/8] 本机名称标识（仅本机展示用，如 LA-NTT-9929）%s\n' "$C_CYAN" "$C_RESET"
     prompt_input new_name "本机名称" "$cur_name"
 
-    printf '\n%s[步骤 2/7] 对外连接地址（自动探测 IPv4=%s | IPv6=%s）%s\n' "$C_CYAN" "${cur_v4:-无}" "${cur_v6:-无}" "$C_RESET"
+    printf '\n%s[步骤 2/8] 对外连接地址（自动探测 IPv4=%s | IPv6=%s）%s\n' "$C_CYAN" "${cur_v4:-无}" "${cur_v6:-无}" "$C_RESET"
     prompt_input new_host "自定义对外域名或共享 NAT IP（直接回车使用探测 IP）" "$cur_host"
 
-    printf '\n%s[步骤 3/7] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s[步骤 3/8] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
     prompt_input new_maxp "剩余可用端口映射数量" "$cur_maxp"
     is_uint "$new_maxp" || new_maxp="0"
 
-    printf '\n%s[步骤 4/7] 本机月总流量套餐 GB（仅用于展示剩余未分配流量与超售率，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s[步骤 4/8] 本机月总流量套餐 GB（仅用于展示剩余未分配流量与超售率，0=不限）%s\n' "$C_CYAN" "$C_RESET"
     prompt_input new_qgb "服务器月总流量 (GB)" "$cur_qgb"
     is_nonneg_float "$new_qgb" || new_qgb="0"
 
-    printf '\n%s[步骤 5/7] 本机总带宽 Mbps（如 500、1000，创建节点限速时作为参考，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s[步骤 5/8] 本机总带宽 Mbps（如 500、1000，创建节点限速时作为参考，0=不限）%s\n' "$C_CYAN" "$C_RESET"
     prompt_input new_bw "服务器总带宽 (Mbps)" "$cur_bw"
     is_uint "$new_bw" || new_bw="0"
 
-    printf '\n%s[步骤 6/7] 本机账单每月流量重置日（1-28，创建节点时自动作为默认重置日，0=不设置）%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s[步骤 6/8] 本机账单每月流量重置日（1-28，创建节点时自动作为默认重置日，0=不设置）%s\n' "$C_CYAN" "$C_RESET"
     prompt_input new_rday "流量重置日期 (1-28)" "$cur_rday"
     if ! is_uint "$new_rday" || [ "$new_rday" -gt 28 ]; then
         new_rday="0"
@@ -122,7 +122,7 @@ menu_first_run_wizard() {
         --argjson rd "$new_rday" \
         '.meta.server_name = $sn | .meta.public_host = $ph | .meta.max_port_mappings = $mp | .meta.host_monthly_quota_gb = $qg | .meta.host_bandwidth_mbps = $bw | .meta.host_reset_day = $rd | .meta.initialized = true'
 
-    printf '\n%s[步骤 7/7] 纯落地防直连保护（屏蔽中国大陆 IPv4+IPv6 直连代理端口，自动保护 SSH）%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s[步骤 7/8] 纯落地防直连保护（屏蔽中国大陆 IPv4+IPv6 直连代理端口，自动保护 SSH）%s\n' "$C_CYAN" "$C_RESET"
     local cn_def="y"
     [ "$cur_cn" = "off" ] && [ "$is_rerun" = "1" ] && cn_def="n"
     if confirm_yn "是否立即开启「屏蔽中国 IP 直连 (黑名单)」纯落地防护？" "$cn_def"; then
@@ -154,6 +154,13 @@ menu_first_run_wizard() {
                 fw_apply || true
             fi
         fi
+    fi
+
+    printf '\n%s[步骤 8/8] LXC 温和网络参数优化（降低握手延迟/防空闲降速，自动跳过宿主机只读项，开机自动恢复）%s\n' "$C_CYAN" "$C_RESET"
+    if confirm_yn "是否立即执行 LXC 温和网络参数优化？" "y"; then
+        os_apply_lxc_safe_tuning 0
+    else
+        db_mutate '.meta.lxc_tcp_tune = false' >/dev/null 2>&1 || true
     fi
 
     log_ok "本机基础配置已保存！"

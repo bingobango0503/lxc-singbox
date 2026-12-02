@@ -169,7 +169,17 @@ if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; th
     pkg_install_tracked nftables || log_warn "nftables 安装失败，将在无防火墙权限降级模式下继续。"
 fi
 
+EXISTING_DB=0
+[ -f "$LSB_DB_FILE" ] && EXISTING_DB=1
 db_init
+
+if [ "$EXISTING_DB" -eq 1 ]; then
+    OLD_USERS="$(db_get '.users | length' 2>/dev/null || echo 0)"
+    OLD_NODES="$(db_get '.nodes | length' 2>/dev/null || echo 0)"
+    if [ "${OLD_USERS:-0}" -gt 0 ] || [ "${OLD_NODES:-0}" -gt 0 ]; then
+        log_warn "检测到本机已有历史数据（${OLD_USERS} 位用户，${OLD_NODES} 条节点），重跑安装脚本已自动保留原配置；如需彻底清空请进 lsb -> 7 -> 9 卸载。"
+    fi
+fi
 
 # Probe public IPv4 / IPv6 once during initial setup
 log_info "正在探测本机公网地址..."

@@ -51,7 +51,10 @@ fw_probe_caps() {
                 nft "add quota inet ${pt} q1 { over 100 bytes }" >/dev/null 2>&1 && CAP_NFT_QUOTA=1
                 nft "add rule inet ${pt} inp tcp dport 65530 limit rate over 100 kbytes/second burst 64 kbytes drop" >/dev/null 2>&1 && CAP_NFT_LIMIT=1
                 nft "add rule inet ${pt} inp tcp dport 65530 ct state new ct count over 50 drop" >/dev/null 2>&1 && CAP_NFT_CT_COUNT=1
-                nft "add set inet ${pt} s1 { type ipv4_addr; flags dynamic, timeout; timeout 5m; size 64; }" >/dev/null 2>&1 && CAP_NFT_DYN_SET=1
+                nft "add set inet ${pt} s1 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 1; }" >/dev/null 2>&1 \
+                    && nft "add rule inet ${pt} inp tcp dport 65530 ct state new update @s1 { ip saddr timeout 10s }" >/dev/null 2>&1 \
+                    && nft "add rule inet ${pt} inp tcp dport 65530 ip saddr != @s1 drop" >/dev/null 2>&1 \
+                    && CAP_NFT_DYN_SET=1
             fi
             if nft "add chain inet ${pt} outp { type filter hook output priority filter; policy accept; }" >/dev/null 2>&1; then
                 nft "add rule inet ${pt} outp meta skuid 0 tcp dport 65530 accept" >/dev/null 2>&1 && CAP_NFT_SKUID=1
@@ -322,10 +325,46 @@ fw_render_nft_ruleset() {
             fi
         fi
         if [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
-            printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 5m; size 128; }\n' "$nid"
-            printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 5m; size 128; }\n' "$nid"
-            printf '    set ban4_%s { type ipv4_addr; flags timeout; timeout 5m; size 128; }\n' "$nid"
-            printf '    set ban6_%s { type ipv6_addr; flags timeout; timeout 5m; size 128; }\n' "$nid"
+            printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
+            printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
+        fi
+    done <<EOF
+$node_lines
+EOF
+
+    # Shared CN / Whitelist helper chains (avoids double ip saddr matches in one rule;
+    # `return` hands whitelisted packets back to `input` so counters/quotas still apply!)
+    if [ "$cn_mode" = "whitelist" ]; then
+        printf '\n    chain wl_check {\n'
+        printf '        ip saddr @whitelist_v4 return\n'
+        printf '        ip6 saddr @whitelist_v6 return\n'
+        printf '        drop\n'
+        printf '    }\n'
+    elif [ "$cn_mode" = "blacklist" ]; then
+        printf '\n    chain cn_check {\n'
+        [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
+        [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
+        [ -n "$cn_v4_elems" ] && printf '        ip saddr @cn_v4 drop\n'
+        [ -n "$cn_v6_elems" ] && printf '        ip6 saddr @cn_v6 drop\n'
+        printf '    }\n'
+    fi
+
+    # Per-node real-time 0ms IP slot helper chains (strictly isolated per node!)
+    while IFS='	' read -r nid proto port active rem_raw bmode speed mconns mips; do
+        [ -z "$nid" ] && continue
+        if [ "$active" = "1" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
+            printf '\n    chain ipchk_%s {\n' "$nid"
+            [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
+            [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
+            printf '        meta l4proto tcp ct state new update @ips4_%s { ip saddr timeout 10s }\n' "$nid"
+            printf '        meta l4proto tcp ct state established,related update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
+            printf '        meta l4proto udp update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
+            printf '        ip saddr != @ips4_%s drop\n' "$nid"
+            printf '        meta l4proto tcp ct state new update @ips6_%s { ip6 saddr timeout 10s }\n' "$nid"
+            printf '        meta l4proto tcp ct state established,related update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
+            printf '        meta l4proto udp update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
+            printf '        ip6 saddr != @ips6_%s drop\n' "$nid"
+            printf '    }\n'
         fi
     done <<EOF
 $node_lines
@@ -352,39 +391,14 @@ EOF
 
             # China direct-connection blocking (scoped strictly to managed proxy ports)
             if [ "$cn_mode" = "whitelist" ]; then
-                printf '        %s dport %s ip saddr != @whitelist_v4 drop\n' "$p4" "$port"
-                printf '        %s dport %s ip6 saddr != @whitelist_v6 drop\n' "$p4" "$port"
+                printf '        %s dport %s jump wl_check\n' "$p4" "$port"
             elif [ "$cn_mode" = "blacklist" ]; then
-                if [ -n "$cn_v4_elems" ]; then
-                    if [ -n "$wl_v4" ]; then
-                        printf '        %s dport %s ip saddr != @whitelist_v4 ip saddr @cn_v4 drop\n' "$p4" "$port"
-                    else
-                        printf '        %s dport %s ip saddr @cn_v4 drop\n' "$p4" "$port"
-                    fi
-                fi
-                if [ -n "$cn_v6_elems" ]; then
-                    if [ -n "$wl_v6" ]; then
-                        printf '        %s dport %s ip6 saddr != @whitelist_v6 ip6 saddr @cn_v6 drop\n' "$p4" "$port"
-                    else
-                        printf '        %s dport %s ip6 saddr @cn_v6 drop\n' "$p4" "$port"
-                    fi
-                fi
+                printf '        %s dport %s jump cn_check\n' "$p4" "$port"
             fi
 
-            # Dynamic IP tracking & temporary ban check
+            # Real-time 0ms per-node unique source IP slot limit
             if [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
-                printf '        %s dport %s ip saddr @ban4_%s drop\n' "$p4" "$port" "$nid"
-                printf '        %s dport %s ip6 saddr @ban6_%s drop\n' "$p4" "$port" "$nid"
-                if [ -n "$wl_v4" ]; then
-                    printf '        %s dport %s ip saddr != @whitelist_v4 add @ips4_%s { ip saddr }\n' "$p4" "$port" "$nid"
-                else
-                    printf '        %s dport %s add @ips4_%s { ip saddr }\n' "$p4" "$port" "$nid"
-                fi
-                if [ -n "$wl_v6" ]; then
-                    printf '        %s dport %s ip6 saddr != @whitelist_v6 add @ips6_%s { ip6 saddr }\n' "$p4" "$port" "$nid"
-                else
-                    printf '        %s dport %s add @ips6_%s { ip6 saddr }\n' "$p4" "$port" "$nid"
-                fi
+                printf '        %s dport %s jump ipchk_%s\n' "$p4" "$port" "$nid"
             fi
 
             # Per-port concurrent connection limit
