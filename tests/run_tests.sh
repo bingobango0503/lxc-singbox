@@ -91,17 +91,49 @@ assert_eq "$(gb_to_bytes 100)" "107374182400" "gb_to_bytes 100"
 assert_eq "$(b64_encode "user:pass")" "dXNlcjpwYXNz" "b64_encode without line wrap"
 assert_eq "$(pad_right "用户ID" 8)" "用户ID  " "pad_right CJK works without %*s (mawk/BusyBox 1.37 safe)"
 assert_eq "$(pad_right "abc" 6)" "abc   " "pad_right ASCII works cleanly"
+assert_eq "$(pad_right "$(printf '\033[31mab\033[0m')" 4)" "ab  " "pad_right strips control/CSI sequences safely"
 assert_contains "$(url_encode "中文 节点:1")" "%20" "url_encode encodes space & UTF-8"
+assert_contains "$(url_encode 'a\b')" "%5C" "url_encode preserves literal backslash (ENVIRON safe)"
 assert_not_contains "$(url_encode "a+b:c/d")" ":" "url_encode escapes colon"
+assert_eq "$(norm_uint "08")" "8" "norm_uint strips leading zero (no octal crash on 08)"
+assert_eq "$(norm_uint "000")" "0" "norm_uint normalizes 000 -> 0"
+assert_eq "$(norm_float "08.5")" "8.5" "norm_float normalizes 08.5 -> 8.5"
+assert_eq "$(num_sub 100 30)" "70" "num_sub 100 - 30 = 70"
+assert_eq "$(num_sub 30 100)" "0" "num_sub clamps negative to 0"
+num_gt "10000000000000" "9999999999999" && ok "num_gt handles >32-bit 64-bit byte counts" || fail "num_gt 64-bit"
+
+# Regression C1/C2: prompt_input injection safety & un_prompt_max_conns / un_prompt_max_ips
+inj_file="${TEST_ROOT}/inj_marker"
+inj_out=""
+prompt_input inj_out "Test" "" <<EOF
+\$(touch ${inj_file}) 'a' "b" \\c
+EOF
+[ ! -e "$inj_file" ] && ok "prompt_input never executes command substitution" || fail "prompt_input executed injection!"
+assert_contains "$inj_out" 'touch' "prompt_input preserves literal input string safely"
+un_prompt_max_conns "0" <<'EOF'
+120
+EOF
+assert_eq "$LSB_PROMPT_RES" "120" "un_prompt_max_conns returns entered value (no _val shadowing)"
+un_prompt_max_ips "0" <<'EOF'
+2
+EOF
+assert_eq "$LSB_PROMPT_RES" "2" "un_prompt_max_ips returns entered value (no _val shadowing)"
+
 is_valid_date "2026-02-28" && ok "is_valid_date accepts 2026-02-28" || fail "is_valid_date 2026-02-28"
 is_valid_date "2026-02-29" && fail "is_valid_date rejects non-leap 2026-02-29" || ok "is_valid_date rejects non-leap 2026-02-29"
 is_valid_date "2028-02-29" && ok "is_valid_date accepts leap 2028-02-29" || fail "is_valid_date 2028-02-29"
 is_valid_date "$(date_add_days 30)" && ok "date_add_days 30 produces valid ISO date" || fail "date_add_days 30"
+is_valid_date "$(date_add_days 08)" && ok "date_add_days 08 handles leading zero safely" || fail "date_add_days 08"
 date_is_expired "2020-01-01" && ok "date_is_expired detects past date" || fail "date_is_expired past"
 date_is_expired "2099-01-01" && fail "date_is_expired rejects future date" || ok "date_is_expired future"
 is_valid_ip_or_cidr "1.2.3.4/24" && ok "is_valid_ip_or_cidr IPv4 CIDR" || fail "is_valid_ip_or_cidr IPv4 CIDR"
 is_valid_ip_or_cidr "2001:db8::/32" && ok "is_valid_ip_or_cidr IPv6 CIDR" || fail "is_valid_ip_or_cidr IPv6 CIDR"
+is_valid_ip_or_cidr "::1" && ok "is_valid_ip_or_cidr accepts ::1" || fail "is_valid_ip_or_cidr ::1"
 is_valid_ip_or_cidr "999.1.1.1" && fail "is_valid_ip_or_cidr rejects 999.1.1.1" || ok "is_valid_ip_or_cidr rejects bad IP"
+is_valid_ip_or_cidr ":" && fail "is_valid_ip_or_cidr rejects lone colon ':'" || ok "is_valid_ip_or_cidr rejects ':'"
+is_valid_ip_or_cidr ":::" && fail "is_valid_ip_or_cidr rejects ':::'" || ok "is_valid_ip_or_cidr rejects ':::'"
+is_valid_ip_or_cidr "1::2::3" && fail "is_valid_ip_or_cidr rejects double '::'" || ok "is_valid_ip_or_cidr rejects 1::2::3"
+is_valid_ip_or_cidr "deadbeef::1" && fail "is_valid_ip_or_cidr rejects >4 hex digits" || ok "is_valid_ip_or_cidr rejects deadbeef::1"
 
 # RAM profile tests across 65MB - 512MB LXC
 assert_eq "$(os_ram_profile_params 65)" "ultra 35MiB 20 1" "RAM profile 65MB LXC (ultra)"
@@ -114,11 +146,14 @@ printf '999999\n' > "${LSB_LOCK_DIR}/pid"
 lsb_lock_acquire 3 && ok "Lock recovers from stale dead PID" || fail "Lock stale PID recovery"
 lsb_lock_release
 
-# Path traversal protection in safe_tar_extract
+# Path traversal & symlink protection in safe_tar_extract
 mkdir -p "${TEST_ROOT}/tar_bad/sub"
 printf 'x\n' > "${TEST_ROOT}/tar_bad/ok.txt"
 tar -czf "${TEST_ROOT}/good.tar.gz" -C "${TEST_ROOT}/tar_bad" ok.txt
 safe_tar_extract "${TEST_ROOT}/good.tar.gz" "${TEST_ROOT}/tar_out" && ok "safe_tar_extract extracts valid tar.gz" || fail "safe_tar_extract valid"
+ln -s /etc/passwd "${TEST_ROOT}/tar_bad/evil_link"
+tar -czf "${TEST_ROOT}/symlink.tar.gz" -C "${TEST_ROOT}/tar_bad" evil_link
+safe_tar_extract "${TEST_ROOT}/symlink.tar.gz" "${TEST_ROOT}/tar_out_bad" 2>/dev/null && fail "safe_tar_extract allowed symlink!" || ok "safe_tar_extract rejects symlink archive"
 
 printf '\n=== [3/7] Database, All 7 Protocols, Compact IDs (n01), & Real sing-box v1.14 Check ===\n'
 os_detect
@@ -170,10 +205,25 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     done
 
     assert_eq "$(db_resolve_node_id "1")" "n01" "db_resolve_node_id resolves shorthand '1' -> n01"
+    assert_eq "$(db_resolve_node_id "007")" "n07" "db_resolve_node_id resolves '007' -> n07"
     assert_eq "$(db_resolve_node_id "n07")" "n07" "db_resolve_node_id resolves 'n07' -> n07"
 
     # Validate ALL 7 protocols simultaneously with real sing-box check!
     engine_render_config && ok "sing-box check passes with ALL 7 protocols combined!" || fail "sing-box check all 7 protocols"
+
+    # Regression C5: Verify SSRF protection resolves domains before ip_is_private reject
+    cfg_txt="$(cat "$LSB_CFG_FILE")"
+    assert_contains "$cfg_txt" '"action": "resolve"' "config.json resolves domains before SSRF private-IP check"
+    assert_contains "$cfg_txt" '"ip_is_private": true' "config.json includes ip_is_private reject rule"
+
+    # Regression C3: Verify boolean false toggles actually disable SSRF & SMTP rules (no jq false // true bug)
+    db_mutate '.security.block_private_ssrf = false | .security.block_smtp_outbound = false'
+    engine_render_config && ok "sing-box check passes with SSRF=false & SMTP=false" || fail "sing-box check SSRF/SMTP false"
+    cfg_off="$(cat "$LSB_CFG_FILE")"
+    assert_not_contains "$cfg_off" '"ip_is_private": true' "block_private_ssrf=false disables ip_is_private rule"
+    assert_not_contains "$cfg_off" '25,' "block_smtp_outbound=false disables SMTP port reject"
+    db_mutate '.security.block_private_ssrf = true | .security.block_smtp_outbound = true'
+    engine_render_config >/dev/null 2>&1
 
     # Also test ipv4_only outbound strategy
     db_mutate '.meta.outbound_strategy = "ipv4_only"'
@@ -191,6 +241,11 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
         idx=$((idx + 1))
     done
 
+    # Regression H12: SIP022 SS-2022 URI uses literal colon between method and urlencoded password
+    uri_ss2022="$(proto_build_uri "n02")"
+    assert_contains "$uri_ss2022" "ss://2022-blake3-aes-256-gcm:" "SS-2022 URI complies with SIP022 (literal colon after method)"
+    assert_not_contains "$uri_ss2022" "2022-blake3-aes-256-gcm%3A" "SS-2022 URI does NOT percent-encode method:pass delimiter"
+
     # Test IPv6 bracket formatting in URI
     uri_v6="$(proto_build_uri "n01" "2001:db8::10")"
     assert_contains "$uri_v6" "@[2001:db8::10]:40001" "IPv6 host properly wrapped in brackets"
@@ -201,6 +256,7 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     ss_256="$(proto_gen_params_json "ss-2022" "2022-blake3-aes-256-gcm")"
     assert_contains "$ss_256" "2022-blake3-aes-256-gcm" "SS-2022 256-bit generated"
     db_mutate --argjson p "$ss_aead" '.nodes += [{id:"n08", protocol:"ss-2022", listen_port:30099, public_port:30099, public_name:"SS-AEAD", local_note:"经典AEAD", enabled:true, status:"active", status_reason:"", created_at:1, expire_date:"", reset_day:0, last_reset_ym:"2026-12", quota_bytes:0, billing_mode:"both", rate_multiplier:1.0, used_up_bytes:0, used_down_bytes:0, last_kernel_up:0, last_kernel_down:0, speed_limit_mbps:0, max_conns:0, max_ips:0, params:$p}]'
+    assert_eq "$(db_resolve_node_id "08")" "n08" "db_resolve_node_id resolves '08' -> n08 (base-10, no octal crash)"
     engine_render_config && ok "sing-box check passes with classic AEAD + SS-2022 256-bit" || fail "sing-box check with AEAD SS"
     uri_aead="$(proto_build_uri "n08")"
     assert_contains "$uri_aead" "ss://" "Classic AEAD SS URI generated cleanly"
@@ -229,7 +285,7 @@ db_mutate '(.nodes[] | select(.id == "n02")).billing_mode = "out_only" | (.nodes
 
 nft_out="$(fw_render_nft_ruleset)"
 assert_not_contains "$nft_out" "flush ruleset" "nftables NEVER flushes host ruleset"
-assert_contains "$nft_out" "flush table inet lsb" "nftables flushes ONLY owned table inet lsb"
+assert_contains "$nft_out" "delete table inet lsb" "nftables atomically recreates ONLY owned table inet lsb (prevents counter/set staleness)"
 assert_contains "$nft_out" "tcp dport { 22, 2222 } accept" "nftables protects SSH ports before proxy rules"
 assert_contains "$nft_out" "chain cn_check {" "nftables emits isolated cn_check chain (avoids duplicate ip saddr)"
 assert_contains "$nft_out" "ip saddr @whitelist_v4 return" "cn_check honors IPv4 whitelist cleanly via return"
@@ -243,12 +299,16 @@ assert_contains "$nft_out" "limit rate over 6900 kbytes/second" "nftables gives 
 assert_contains "$nft_out" "ct state new ct count over 100 drop" "nftables emits concurrent connection limit"
 assert_contains "$nft_out" "set ips4_n01 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "nftables sizes dynamic IP slot set to exact max_ips"
 assert_contains "$nft_out" "chain ipchk_n01 {" "nftables emits dedicated per-node ipchk chain"
-assert_contains "$nft_out" "meta l4proto tcp ct state new update @ips4_n01 { ip saddr timeout 10s }" "nftables emits 10s anti-scanner TCP SYN slot update"
-assert_contains "$nft_out" "meta l4proto tcp ct state established,related update @ips4_n01 { ip saddr timeout 45s }" "nftables emits 45s rolling slot refresh on active TCP"
+assert_contains "$nft_out" "ct state new update @ips4_n01 { ip saddr timeout 10s }" "nftables emits 10s anti-scanner provisional slot update"
+assert_contains "$nft_out" "ct status assured update @ips4_n01 { ip saddr timeout 45s }" "nftables uses ct status assured for 45s rolling slot refresh (blocks half-open scan bypass)"
 assert_contains "$nft_out" "ip saddr != @ips4_n01 drop" "nftables drops extra IPs immediately at 0ms when set is full"
 assert_contains "$nft_out" "set ips4_n08 { type ipv4_addr; flags dynamic, timeout; timeout 120s; size 64; }" "max_ips=0 node still gets observation-only IP tracking set"
 assert_contains "$nft_out" "update @ips4_n08 { ip saddr timeout 120s }" "max_ips=0 node tracks active client IPs without dropping"
 assert_contains "$nft_out" "quota q_n07 { over 0 bytes }" "disabled node gets over 0 bytes hard block"
+
+# Regression H5: Verify limit -> quota -> counter rule order in input chain (dropped packets never billed)
+n01_in_order="$(printf '%s\n' "$nft_out" | awk '/tcp dport 30001 / && /limit rate|quota name|counter name/ { if (/limit rate/) print "L"; else if (/quota name/) print "Q"; else if (/counter name/) print "C" }' | tr -d '\n')"
+assert_eq "$n01_in_order" "LQC" "nftables enforces limit -> quota -> counter order (no billing dropped packets)"
 
 # Clean up temporary n08 before quota stats check
 db_mutate '.nodes = [.nodes[] | select(.id != "n08")]'
@@ -301,11 +361,30 @@ oversell_json="$(db_oversell_stats_json)"
 assert_eq "$(printf '%s' "$oversell_json" | jq -r '.node_total')" "7" "Oversell stats reports 7 nodes"
 assert_eq "$(printf '%s' "$oversell_json" | jq -r '.node_expired')" "1" "Oversell stats reports 1 expired node"
 
-printf '\n=== [7/7] Backup & Migration Integrity + Secret Leak Audit ===\n'
+printf '\n=== [7/7] Backup & Migration Integrity + Validation + Secret Leak Audit ===\n'
+db_validate_file "$LSB_DB_FILE" && ok "db_validate_file accepts valid db.json" || fail "db_validate_file valid"
+bad_db="${TEST_ROOT}/bad_db.json"
+printf '{"meta":{},"security":{},"nodes":[{"id":"n01;drop","protocol":"vless-reality","listen_port":99999}]}\n' > "$bad_db"
+db_validate_file "$bad_db" && fail "db_validate_file accepted malicious ID/port!" || ok "db_validate_file rejects malicious ID & out-of-range port"
+
 backup_create && ok "backup_create produces tar.gz archive" || fail "backup_create"
 bk_file="$(ls "${LSB_BACKUP_DIR}"/lsb-backup-*.tar.gz | head -n 1)"
 tar -tzf "$bk_file" | grep -qx "db.json" && ok "Backup contains db.json" || fail "Backup missing db.json"
 tar -tzf "$bk_file" | grep -q "cert/self.cer" && ok "Backup contains cert/self.cer" || fail "Backup missing cert"
+
+# Regression C4: Craft malicious backup with injected nftables syntax in geo/cn_v4.txt
+mal_stage="${TEST_ROOT}/mal_bk"
+mkdir -p "${mal_stage}/geo"
+cp "$LSB_DB_FILE" "${mal_stage}/db.json"
+printf '1.1.1.0/24\n2.2.2.2 }; flush ruleset; {\n' > "${mal_stage}/geo/cn_v4.txt"
+tar -czf "${TEST_ROOT}/mal_bk.tar.gz" -C "$mal_stage" db.json geo
+engine_apply_all() { return 0; }
+backup_restore "${TEST_ROOT}/mal_bk.tar.gz" <<'EOF' && ok "backup_restore succeeds while sanitizing geo/cn_v4.txt" || fail "backup_restore failed on valid db"
+y
+EOF
+cn_restored="$(cat "${LSB_GEO_DIR}/cn_v4.txt")"
+assert_contains "$cn_restored" "1.1.1.0/24" "backup_restore preserves valid CIDR"
+assert_not_contains "$cn_restored" "flush ruleset" "backup_restore strips injected nftables syntax from geo/cn_v4.txt"
 
 # Verify .gitignore excludes link.md and zero tokens exist in tracked codebase
 grep -Fxq "link.md" "${REPO_DIR}/.gitignore" && ok ".gitignore explicitly ignores link.md" || fail ".gitignore missing link.md"

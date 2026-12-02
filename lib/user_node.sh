@@ -1,11 +1,10 @@
 #!/bin/sh
 # lxc-singbox - user_node.sh
 # Unified tenant/node lifecycle management (1 node = 1 tenant/rental slot, IDs n01/n02/...),
-# live traffic & oversell dashboard, clean share links, and on-demand QR code.
+# 64-bit safe traffic & oversell dashboard, transactional edits with rollback, and on-demand QR.
 
 LSB_PROMPT_RES=""
 
-# Helper: resolve date input (empty=permanent, +N=N days from today, YYYY-MM-DD=exact date)
 un_parse_expire_input() {
     local inp="$1"
     case "$inp" in
@@ -14,8 +13,9 @@ un_parse_expire_input() {
             return 0
             ;;
         +*)
-            local d="${inp#+}"
-            if is_uint "$d" && [ "$d" -gt 0 ]; then
+            local d
+            d="$(norm_uint "${inp#+}" 2>/dev/null || true)"
+            if [ -n "$d" ] && [ "$d" -gt 0 ]; then
                 date_add_days "$d"
                 return 0
             fi
@@ -31,7 +31,6 @@ un_parse_expire_input() {
     esac
 }
 
-# Show current host traffic budget & remaining unallocated quota (purely informational)
 un_print_host_quota_hint() {
     local sj host_q alloc unlim
     sj="$(db_oversell_stats_json)"
@@ -39,15 +38,16 @@ un_print_host_quota_hint() {
     alloc="$(printf '%s' "$sj" | jq -r '.allocated_quota_bytes')"
     unlim="$(printf '%s' "$sj" | jq -r '.unlimited_nodes')"
 
-    if [ "${host_q:-0}" -gt 0 ]; then
-        if [ "$alloc" -le "$host_q" ]; then
-            local rem=$((host_q - alloc))
+    if num_gt "$host_q" 0; then
+        if num_le "$alloc" "$host_q"; then
+            local rem
+            rem="$(num_sub "$host_q" "$alloc")"
             printf '%s[流量参考] 服务器总流量: %s | 已分配: %s | 剩余未分配: %s' \
                 "$C_CYAN" "$(format_bytes "$host_q")" "$(format_bytes "$alloc")" "$(format_bytes "$rem")"
         else
-            local over=$((alloc - host_q))
-            local pct
-            pct="$(awk -v a="$alloc" -v h="$host_q" 'BEGIN{ printf "%.1f", (a * 100.0) / h }')"
+            local over pct
+            over="$(num_sub "$alloc" "$host_q")"
+            pct="$(LC_ALL=C awk -v a="$alloc" -v h="$host_q" 'BEGIN{ printf "%.1f", (a * 100.0) / h }')"
             printf '%s[流量参考] 服务器总流量: %s | 已分配: %s | 已超售: %s (超售率 %s%%)' \
                 "$C_YELLOW" "$(format_bytes "$host_q")" "$(format_bytes "$alloc")" "$(format_bytes "$over")" "$pct"
         fi
@@ -87,36 +87,63 @@ un_print_host_port_hint() {
     fi
 }
 
-# Interactive prompt for max_conns with clear description & anti-footgun guard
+# Check if port is safe to bind (not SSH port, not used by another node, not bound on host)
+un_validate_new_listen_port() {
+    local port="$1"
+    local old_port="${2:-}"
+    if ! is_valid_port "$port"; then
+        log_err "端口必须在 1-65535 之间。"
+        return 1
+    fi
+    local p
+    p="$(norm_uint "$port")"
+    if jq -e --argjson p "$p" '.security.ssh_ports[]? | select(. == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
+        log_err "端口 ${p} 是当前 SSH 管理端口，禁止用作代理端口（防误锁）！"
+        return 1
+    fi
+    if [ "$p" != "$old_port" ]; then
+        if jq -e --argjson p "$p" '.nodes[]? | select(.listen_port == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
+            log_err "端口 ${p} 已被现有节点占用，请更换。"
+            return 1
+        fi
+        if os_port_in_use "$p"; then
+            log_err "端口 ${p} 已被本机其他进程占用，请更换。"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 un_prompt_max_conns() {
-    local _cur="${1:-0}"
-    local _val=""
+    local cur="${1:-0}"
+    local in_val=""
     printf '\n%s[说明] 最大并发连接数 = 此节点同一时刻允许打开的连接总条数。%s\n' "$C_CYAN" "$C_RESET"
     printf '%s       注意：正常浏览一个网页或刷视频会同时开启 20~80 条连接，填 1 会导致打不开网页！%s\n' "$C_CYAN" "$C_RESET"
     printf '%s       个人日常建议 100~200，或填 0（不限制）；如只想限制“几个人同时用”，请看下一项。%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input _val "最大并发连接数（0=不限制，推荐 0 或 100）" "$_cur"
-    is_uint "$_val" || _val="0"
-    if [ "$_val" -ge 1 ] && [ "$_val" -le 15 ]; then
-        printf '%s[提醒] 你输入了 %s 条并发连接，数值过小会导致网页/视频频繁断流打不开！%s\n' "$C_YELLOW" "$_val" "$C_RESET"
+    prompt_input in_val "最大并发连接数（0=不限制，推荐 0 或 100）" "$cur" || return 1
+    in_val="$(norm_uint "$in_val" 2>/dev/null || echo 0)"
+    if [ "$in_val" -ge 1 ] && [ "$in_val" -le 15 ]; then
+        printf '%s[提醒] 你输入了 %s 条并发连接，数值过小会导致网页/视频频繁断流打不开！%s\n' "$C_YELLOW" "$in_val" "$C_RESET"
         if confirm_yn "是否改为 0（不限制并发连接数，仅用下一项限制在线设备/IP数）？" "y"; then
-            _val="0"
+            in_val="0"
         fi
     fi
-    LSB_PROMPT_RES="$_val"
+    LSB_PROMPT_RES="$in_val"
+    return 0
 }
 
 un_prompt_max_ips() {
-    local _cur="${1:-0}"
-    local _val=""
+    local cur="${1:-0}"
+    local in_val=""
     printf '\n%s[说明] 同时在线独立 IP 数（仅针对「当前这一条节点」独立生效，绝不影响机主或其他租户的节点！）%s\n' "$C_CYAN" "$C_RESET"
     printf '%s       原理：在内核实时限制同一时刻最多几个不同公网 IP 连接此节点端口，超出的第 N+1 个 IP 秒级丢包拦截；%s\n' "$C_CYAN" "$C_RESET"
     printf '%s             原设备断开或切 WiFi/5G 后约 45 秒自动释放名额。填 1=防多人共用，填 0=不限制。%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input _val "当前节点最多允许同时在线的独立 IP 数（0=不限制）" "$_cur"
-    is_uint "$_val" || _val="0"
-    LSB_PROMPT_RES="$_val"
+    prompt_input in_val "当前节点最多允许同时在线的独立 IP 数（0=不限制）" "$cur" || return 1
+    in_val="$(norm_uint "$in_val" 2>/dev/null || echo 0)"
+    LSB_PROMPT_RES="$in_val"
+    return 0
 }
 
-# Print unified tenant/node list table (with dedicated Expiry Date & Local-Only Remark columns)
 node_list_table() {
     quota_sync_counters >/dev/null 2>&1 || true
     local cnt
@@ -172,7 +199,7 @@ node_list_table() {
         else
             port_s="${lport}->${pport}"
         fi
-        if [ "$quota" -gt 0 ]; then
+        if num_gt "$quota" 0; then
             traf_s="$(format_bytes "$billed")/$(format_bytes "$quota")"
         else
             traf_s="$(format_bytes "$billed")/不限"
@@ -193,12 +220,10 @@ $rows
 EOF
 }
 
-# Backward-compatible alias for any callers referencing user_list_table
 user_list_table() {
     node_list_table
 }
 
-# Unified interactive node/tenant creation wizard (single local remark, compact n01 ID, SNI Top-10)
 node_add_interactive() {
     if [ ! -x "$LSB_SINGBOX_BIN" ]; then
         log_err "sing-box 内核尚未安装，请先在「内核与脚本维护」中安装内核。"
@@ -210,7 +235,7 @@ node_add_interactive() {
 
     local pchoice="" proto="" opt=""
     printf '\n'
-    prompt_input pchoice "请输入协议编号 [1-7]" "1"
+    prompt_input pchoice "请输入协议编号 [1-7]" "1" || return 0
     case "$pchoice" in
         1) proto="vless-reality" ;;
         2) proto="ss-2022" ;;
@@ -222,9 +247,8 @@ node_add_interactive() {
         *) log_err "无效协议编号。"; return 1 ;;
     esac
 
-    # Protocol-specific parameters
     if [ "$proto" = "vless-reality" ]; then
-        proto_pick_reality_sni "www.microsoft.com"
+        proto_pick_reality_sni "www.microsoft.com" || return 0
         opt="$LSB_PICKED_SNI"
     elif [ "$proto" = "ss-2022" ]; then
         printf '\n%s请选择 Shadowsocks 加密方式：%s\n' "$C_BOLD" "$C_RESET"
@@ -235,7 +259,7 @@ node_add_interactive() {
         printf '  5) 2022-blake3-aes-256-gcm        %s— 新一代 SS-2022 256位强加密（32字节密钥，推荐）%s\n' "$C_GREEN" "$C_RESET"
         printf '  6) 2022-blake3-chacha20-poly1305  %s— 新一代 SS-2022 ChaCha20（32字节密钥，无 AES-NI 推荐）%s\n' "$C_CYAN" "$C_RESET"
         local mc=""
-        prompt_input mc "请选择加密方式 [1-6]" "5"
+        prompt_input mc "请选择加密方式 [1-6]" "5" || return 0
         case "$mc" in
             1) opt="aes-128-gcm" ;;
             2) opt="aes-256-gcm" ;;
@@ -247,72 +271,62 @@ node_add_interactive() {
         esac
     fi
 
-    # High random port (20000-59999); public_port defaults equal to listen_port
     local def_port lport pport
     def_port="$(os_pick_high_port)"
     printf '\n%s[端口提示] %s%s\n' "$C_YELLOW" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
     printf '%s           （若供应商面板的外网映射端口与监听端口不同，创建后可在「编辑节点」中单独修改外网端口）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input lport "监听端口（自动随机高位端口，直接回车即可）" "$def_port"
-    if ! is_valid_port "$lport"; then
-        log_err "端口必须在 1-65535 之间。"
-        return 1
-    fi
-    if jq -e --argjson p "$lport" '.nodes[]? | select(.listen_port == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-        log_err "端口 ${lport} 已被现有节点占用，请更换。"
-        return 1
-    fi
+    prompt_input lport "监听端口（自动随机高位端口，直接回车即可）" "$def_port" || return 0
+    un_validate_new_listen_port "$lport" "" || return 1
+    lport="$(norm_uint "$lport")"
     pport="$lport"
 
-    # Single local-only private remark + clean public link name
     local local_note="" def_pub pub_name=""
     printf '\n'
-    prompt_input local_note "租户 / 节点本机备注（仅管理员本机可见，如 老王-月付10元 / 自用，绝不写入链接）" ""
+    prompt_input local_note "租户 / 节点本机备注（仅管理员本机可见，如 老王-月付10元 / 自用，绝不写入链接）" "" || return 0
     def_pub="$(proto_default_prefix "$proto")-${pport}"
-    prompt_input pub_name "对外节点名称（仅用于分享链接 #名称，回车使用默认）" "$def_pub"
+    prompt_input pub_name "对外节点名称（仅用于分享链接 #名称，回车使用默认）" "$def_pub" || return 0
 
-    # Quota, billing mode, multiplier, monthly reset
     local quota_gb="0" quota_bytes=0 bmode_c="1" bmode="both" mult="1.0" def_rday reset_day="0"
     printf '\n'
     un_print_host_quota_hint
-    prompt_input quota_gb "流量上限 GB（输入 0 表示不限制，例如 100）" "0"
-    if ! is_nonneg_float "$quota_gb"; then
+    prompt_input quota_gb "流量上限 GB（输入 0 表示不限制，例如 100）" "0" || return 0
+    quota_gb="$(norm_float "$quota_gb" 2>/dev/null || true)"
+    if [ -z "$quota_gb" ]; then
         log_err "流量上限必须为非负数字。"
         return 1
     fi
     quota_bytes="$(gb_to_bytes "$quota_gb")"
 
     def_rday="$(db_get '.meta.host_reset_day // 0')"
-    if [ "$quota_bytes" -gt 0 ]; then
+    if num_gt "$quota_bytes" 0; then
         printf '计费方向：1) 双向计费(上行+下行)  2) 仅出站/下行计费\n'
-        prompt_input bmode_c "请选择计费方向 [1-2]" "1"
+        prompt_input bmode_c "请选择计费方向 [1-2]" "1" || return 0
         [ "$bmode_c" = "2" ] && bmode="out_only" || bmode="both"
 
-        prompt_input mult "计费倍率（默认 1.0，例如 0.5 / 1.5 / 2.0）" "1.0"
+        prompt_input mult "计费倍率（默认 1.0，例如 0.5 / 1.5 / 2.0）" "1.0" || return 0
+        mult="$(norm_float "$mult" 2>/dev/null || echo "1.0")"
         is_positive_float "$mult" || mult="1.0"
 
-        prompt_input reset_day "每月流量重置日（1-28，输入 0 表示不自动月结重置）" "$def_rday"
-        if ! is_uint "$reset_day" || [ "$reset_day" -gt 28 ]; then
-            reset_day="0"
-        fi
+        prompt_input reset_day "每月流量重置日（1-28，输入 0 表示不自动月结重置）" "$def_rday" || return 0
+        reset_day="$(norm_uint "$reset_day" 2>/dev/null || echo 0)"
+        [ "$reset_day" -gt 28 ] && reset_day="0"
     fi
 
-    # Speed limit, connection limit, online IP limit
     local speed_mbps="0" max_conns="0" max_ips="0"
     printf '\n'
     un_print_host_bw_hint
-    prompt_input speed_mbps "速率上限 Mbps（0 表示不限速，例如 50）" "0"
-    is_uint "$speed_mbps" || speed_mbps="0"
+    prompt_input speed_mbps "速率上限 Mbps（0 表示不限速，例如 50）" "0" || return 0
+    speed_mbps="$(norm_uint "$speed_mbps" 2>/dev/null || echo 0)"
 
-    un_prompt_max_conns "0"
+    un_prompt_max_conns "0" || return 0
     max_conns="$LSB_PROMPT_RES"
 
-    un_prompt_max_ips "0"
+    un_prompt_max_ips "0" || return 0
     max_ips="$LSB_PROMPT_RES"
 
-    # Expiry date
     local exp_in="" exp_date=""
     printf '\n'
-    prompt_input exp_in "到期日（格式 YYYY-MM-DD 或 +30 表示30天后，直接回车=永久）" ""
+    prompt_input exp_in "到期日（格式 YYYY-MM-DD 或 +30 表示30天后，直接回车=永久）" "" || return 0
     if [ -n "$exp_in" ]; then
         exp_date="$(un_parse_expire_input "$exp_in")" || {
             log_err "日期格式无效，应为 YYYY-MM-DD 或 +天数（如 +30）。"
@@ -320,14 +334,20 @@ node_add_interactive() {
         }
     fi
 
-    # Generate protocol params & compact ID (n01, n02, ...)
-    local params_json nid now ym snap
+    # If created before this month's reset_day, leave last_reset_ym empty so current month resets on schedule!
+    local params_json nid now ym dom snap
     params_json="$(proto_gen_params_json "$proto" "$opt")" || return 1
     nid="$(db_next_id nodes n)"
     now="$(date +%s)"
-    ym="$(today_ym)"
+    dom="$(today_dom)"
+    if [ "$reset_day" -gt 0 ] && [ "$dom" -lt "$reset_day" ]; then
+        ym=""
+    else
+        ym="$(today_ym)"
+    fi
 
-    snap="$(db_snapshot_create)" || return 1
+    lsb_lock_acquire 15 || return 1
+    snap="$(db_snapshot_create)" || { lsb_lock_release; return 1; }
     if ! db_mutate \
         --arg id "$nid" \
         --arg proto "$proto" \
@@ -373,6 +393,7 @@ node_add_interactive() {
             params: $params
         }]'; then
         db_snapshot_restore "$snap"
+        lsb_lock_release
         return 1
     fi
 
@@ -380,9 +401,11 @@ node_add_interactive() {
         log_err "应用节点配置失败，正在回滚数据库..."
         db_snapshot_restore "$snap"
         engine_apply_all >/dev/null 2>&1 || true
+        lsb_lock_release
         return 1
     fi
     db_snapshot_discard "$snap"
+    lsb_lock_release
 
     local uri
     uri="$(proto_build_uri "$nid")"
@@ -394,7 +417,23 @@ node_add_interactive() {
         "$C_YELLOW" "$lport" "$(proto_port_mapping_hint "$proto")" "$C_RESET"
 }
 
-# Interactive node/tenant detail & editing submenu
+# Helper: transactional edit with auto-rollback if engine_apply_all fails
+un_apply_or_rollback() {
+    local snap="$1"
+    local ok_msg="$2"
+    if engine_apply_all; then
+        quota_kill_blocked_ports
+        db_snapshot_discard "$snap"
+        log_ok "$ok_msg"
+        return 0
+    else
+        log_err "应用配置失败，已自动回滚至修改前状态！"
+        db_snapshot_restore "$snap"
+        engine_apply_all >/dev/null 2>&1 || true
+        return 1
+    fi
+}
+
 node_manage_single() {
     node_list_table
     local cnt
@@ -403,7 +442,7 @@ node_manage_single() {
 
     local raw_in="" nid=""
     printf '\n'
-    prompt_input raw_in "请输入要管理的节点 ID（如 n01 或直接输数字 1，回车返回）" ""
+    prompt_input raw_in "请输入要管理的节点 ID（如 n01 或直接输数字 1，回车返回）" "" || return 0
     [ -z "$raw_in" ] && return 0
 
     nid="$(db_resolve_node_id "$raw_in" 2>/dev/null || true)"
@@ -453,7 +492,7 @@ node_manage_single() {
         printf '流量详情  : ↑%s / ↓%s | 计费(%s x%s): %s / %s  %s\n' \
             "$(format_bytes "$up")" "$(format_bytes "$down")" \
             "$( [ "$bmode" = "out_only" ] && echo "仅出站" || echo "双向" )" "$mult" \
-            "$(format_bytes "$billed")" "$( [ "$qbytes" -gt 0 ] && format_bytes "$qbytes" || echo "不限" )" \
+            "$(format_bytes "$billed")" "$( num_gt "$qbytes" 0 && format_bytes "$qbytes" || echo "不限" )" \
             "$(progress_bar "$billed" "$qbytes" 12)"
         printf '限控策略  : 限速 %s | 并发连接 %s | 在线IP %s | 到期日 %s | 月重置日 %s\n' \
             "$( [ "$spd" -gt 0 ] && echo "${spd}Mbps" || echo "不限" )" \
@@ -470,84 +509,113 @@ node_manage_single() {
         [ "$proto" = "vless-reality" ] && printf ' 13) 更换 Reality 伪装域名 (自动测速 Top 10)\n'
         printf '  0) 返回\n'
 
-        local act=""
-        prompt_input act "请选择" "0"
+        local act="" snap=""
+        prompt_input act "请选择" "0" || return 0
         case "$act" in
             1)
                 printf '\n%s分享链接：%s\n%s\n' "$C_BOLD" "$C_RESET" "$(proto_build_uri "$nid")"
                 press_any_key
                 ;;
             2)
-                local new_ln new_pn
-                prompt_input new_ln "新的仅本机可见备注" "$( [ "$lnote" = "-" ] && echo "" || echo "$lnote" )"
-                prompt_input new_pn "新的对外名称（用于分享链接 #名称）" "$pname"
-                db_mutate --arg id "$nid" --arg ln "$new_ln" --arg pn "$new_pn" \
-                    '(.nodes[] | select(.id == $id)) |= (.local_note = $ln | .public_name = $pn)'
-                log_ok "已更新备注与对外名称。"
+                local cur_ln="" new_ln="" new_pn=""
+                [ "$lnote" != "-" ] && cur_ln="$lnote"
+                prompt_input new_ln "新的仅本机可见备注（输入 clear 清空备注）" "$cur_ln" || continue
+                [ "$new_ln" = "clear" ] && new_ln=""
+                prompt_input new_pn "新的对外名称（用于分享链接 #名称）" "$pname" || continue
+                if db_mutate --arg id "$nid" --arg ln "$new_ln" --arg pn "$new_pn" \
+                    '(.nodes[] | select(.id == $id)) |= (.local_note = $ln | .public_name = $pn)'; then
+                    log_ok "已更新备注与对外名称。"
+                fi
                 ;;
             3)
-                local nlp npp
-                prompt_input nlp "新的容器监听端口" "$lport"
-                prompt_input npp "外网 NAT 映射端口（与监听端口一致直接回车）" "$nlp"
-                if ! is_valid_port "$nlp" || ! is_valid_port "$npp"; then
-                    log_err "端口号无效。"
-                elif [ "$nlp" != "$lport" ] && jq -e --argjson p "$nlp" '.nodes[]? | select(.listen_port == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
-                    log_err "端口 ${nlp} 已被其他节点占用。"
+                local nlp="" npp=""
+                prompt_input nlp "新的容器监听端口" "$lport" || continue
+                un_validate_new_listen_port "$nlp" "$lport" || continue
+                nlp="$(norm_uint "$nlp")"
+                prompt_input npp "外网 NAT 映射端口（与监听端口一致直接回车）" "$nlp" || continue
+                if ! is_valid_port "$npp"; then
+                    log_err "外网端口号无效。"
+                    continue
+                fi
+                npp="$(norm_uint "$npp")"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg id "$nid" --argjson lp "$nlp" --argjson pp "$npp" \
+                    '(.nodes[] | select(.id == $id)) |= (.listen_port = $lp | .public_port = $pp)'; then
+                    un_apply_or_rollback "$snap" "端口已更新并生效。" && [ "$nlp" != "$lport" ] && fw_kill_port_conns "$lport"
                 else
-                    db_mutate --arg id "$nid" --argjson lp "$nlp" --argjson pp "$npp" \
-                        '(.nodes[] | select(.id == $id)) |= (.listen_port = $lp | .public_port = $pp)'
-                    engine_apply_all && log_ok "端口已更新并生效。"
+                    db_snapshot_discard "$snap"
                 fi
                 ;;
             4)
-                local qgb qb bm_c bm nm nr
+                local qgb="" qb bm_c="" bm nm="" nr=""
                 un_print_host_quota_hint
-                prompt_input qgb "新的流量上限 GB（0=不限）" "$(awk -v b="$qbytes" 'BEGIN{printf "%.2f", b/1073741824}')"
-                if is_nonneg_float "$qgb"; then
-                    qb="$(gb_to_bytes "$qgb")"
-                    printf '计费方向：1) 双向计费  2) 仅出站计费\n'
-                    prompt_input bm_c "请选择 [1-2]" "$( [ "$bmode" = "out_only" ] && echo 2 || echo 1 )"
-                    [ "$bm_c" = "2" ] && bm="out_only" || bm="both"
-                    prompt_input nm "计费倍率" "$mult"
-                    is_positive_float "$nm" || nm="$mult"
-                    prompt_input nr "月结重置日 (1-28, 0=关闭)" "$rday"
-                    if ! is_uint "$nr" || [ "$nr" -gt 28 ]; then nr="$rday"; fi
-                    db_mutate --arg id "$nid" --argjson qb "$qb" --arg bm "$bm" --argjson m "$nm" --argjson r "$nr" \
-                        '(.nodes[] | select(.id == $id)) |= (.quota_bytes = $qb | .billing_mode = $bm | .rate_multiplier = $m | .reset_day = $r)'
-                    quota_evaluate_states || true
-                    engine_apply_all && log_ok "流量策略已更新。"
-                else
+                prompt_input qgb "新的流量上限 GB（0=不限）" "$(LC_ALL=C awk -v b="$qbytes" 'BEGIN{printf "%.2f", b/1073741824}')" || continue
+                qgb="$(norm_float "$qgb" 2>/dev/null || true)"
+                if [ -z "$qgb" ]; then
                     log_err "输入数字无效。"
+                    continue
+                fi
+                qb="$(gb_to_bytes "$qgb")"
+                printf '计费方向：1) 双向计费  2) 仅出站计费\n'
+                prompt_input bm_c "请选择 [1-2]" "$( [ "$bmode" = "out_only" ] && echo 2 || echo 1 )" || continue
+                [ "$bm_c" = "2" ] && bm="out_only" || bm="both"
+                prompt_input nm "计费倍率" "$mult" || continue
+                nm="$(norm_float "$nm" 2>/dev/null || echo "$mult")"
+                is_positive_float "$nm" || nm="$mult"
+                prompt_input nr "月结重置日 (1-28, 0=关闭)" "$rday" || continue
+                nr="$(norm_uint "$nr" 2>/dev/null || echo "$rday")"
+                [ "$nr" -gt 28 ] && nr="$rday"
+
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg id "$nid" --argjson qb "$qb" --arg bm "$bm" --argjson m "$nm" --argjson r "$nr" \
+                    '(.nodes[] | select(.id == $id)) |= (.quota_bytes = $qb | .billing_mode = $bm | .rate_multiplier = $m | .reset_day = $r)'; then
+                    quota_evaluate_states || true
+                    un_apply_or_rollback "$snap" "流量策略已更新。"
+                else
+                    db_snapshot_discard "$snap"
                 fi
                 ;;
             5)
-                local nspd
+                local nspd=""
                 un_print_host_bw_hint
-                prompt_input nspd "新的速率上限 Mbps（0=不限速）" "$spd"
-                if is_uint "$nspd"; then
-                    db_mutate --arg id "$nid" --argjson s "$nspd" '(.nodes[] | select(.id == $id)).speed_limit_mbps = $s'
-                    engine_apply_all && log_ok "速率上限已更新。"
+                prompt_input nspd "新的速率上限 Mbps（0=不限速）" "$spd" || continue
+                nspd="$(norm_uint "$nspd" 2>/dev/null || true)"
+                if [ -n "$nspd" ]; then
+                    snap="$(db_snapshot_create)" || continue
+                    if db_mutate --arg id "$nid" --argjson s "$nspd" '(.nodes[] | select(.id == $id)).speed_limit_mbps = $s'; then
+                        un_apply_or_rollback "$snap" "速率上限已更新。"
+                    else
+                        db_snapshot_discard "$snap"
+                    fi
                 else
                     log_err "请输入非负整数。"
                 fi
                 ;;
             6)
                 local nmc nmi
-                un_prompt_max_conns "$mconn"
+                un_prompt_max_conns "$mconn" || continue
                 nmc="$LSB_PROMPT_RES"
-                un_prompt_max_ips "$mip"
+                un_prompt_max_ips "$mip" || continue
                 nmi="$LSB_PROMPT_RES"
-                db_mutate --arg id "$nid" --argjson c "$nmc" --argjson i "$nmi" \
-                    '(.nodes[] | select(.id == $id)) |= (.max_conns = $c | .max_ips = $i)'
-                engine_apply_all && log_ok "连接数与在线 IP 上限已更新。"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg id "$nid" --argjson c "$nmc" --argjson i "$nmi" \
+                    '(.nodes[] | select(.id == $id)) |= (.max_conns = $c | .max_ips = $i)'; then
+                    un_apply_or_rollback "$snap" "连接数与在线 IP 上限已更新。"
+                else
+                    db_snapshot_discard "$snap"
+                fi
                 ;;
             7)
-                local nexp_in nexp
-                prompt_input nexp_in "新到期日（YYYY-MM-DD / +天数 如 +30 / 输入 0 设为永久）" "$exp"
+                local nexp_in="" nexp=""
+                prompt_input nexp_in "新到期日（YYYY-MM-DD / +天数 如 +30 / 输入 0 设为永久）" "$exp" || continue
                 if nexp="$(un_parse_expire_input "$nexp_in")"; then
-                    db_mutate --arg id "$nid" --arg e "$nexp" '(.nodes[] | select(.id == $id)).expire_date = $e'
-                    quota_evaluate_states || true
-                    engine_apply_all && log_ok "到期日已更新为: ${nexp:-永久}。"
+                    snap="$(db_snapshot_create)" || continue
+                    if db_mutate --arg id "$nid" --arg e "$nexp" '(.nodes[] | select(.id == $id)).expire_date = $e'; then
+                        quota_evaluate_states || true
+                        un_apply_or_rollback "$snap" "到期日已更新为: ${nexp:-永久}。"
+                    else
+                        db_snapshot_discard "$snap"
+                    fi
                 else
                     log_err "日期格式无效。"
                 fi
@@ -555,16 +623,24 @@ node_manage_single() {
             8)
                 local next_en="true"
                 [ "$enabled" = "true" ] && next_en="false"
-                db_mutate --arg id "$nid" --argjson e "$next_en" '(.nodes[] | select(.id == $id)).enabled = $e'
-                [ "$next_en" = "false" ] && fw_kill_port_conns "$lport"
-                engine_apply_all && log_ok "节点启停状态已更新。"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg id "$nid" --argjson e "$next_en" '(.nodes[] | select(.id == $id)).enabled = $e'; then
+                    if un_apply_or_rollback "$snap" "节点启停状态已更新。"; then
+                        [ "$next_en" = "false" ] && fw_kill_port_conns "$lport"
+                    fi
+                else
+                    db_snapshot_discard "$snap"
+                fi
                 ;;
             9)
                 if confirm_yn "确定清零节点 ${nid} 的已用流量吗？" "n"; then
-                    db_mutate --arg id "$nid" \
-                        '(.nodes[] | select(.id == $id)) |= (.used_up_bytes = 0 | .used_down_bytes = 0)'
-                    quota_evaluate_states || true
-                    engine_apply_all && log_ok "已清零流量并刷新限额。"
+                    snap="$(db_snapshot_create)" || continue
+                    if db_mutate --arg id "$nid" '(.nodes[] | select(.id == $id)) |= (.used_up_bytes = 0 | .used_down_bytes = 0)'; then
+                        quota_evaluate_states || true
+                        un_apply_or_rollback "$snap" "已清零流量并刷新限额。"
+                    else
+                        db_snapshot_discard "$snap"
+                    fi
                 fi
                 ;;
             10)
@@ -573,12 +649,15 @@ node_manage_single() {
                     [ "$proto" = "vless-reality" ] && opt_keep="$(printf '%s' "$nj" | jq -r '.params.sni')"
                     [ "$proto" = "ss-2022" ] && opt_keep="$(printf '%s' "$nj" | jq -r '.params.method')"
                     np="$(proto_gen_params_json "$proto" "$opt_keep")" || continue
-                    db_mutate --arg id "$nid" --argjson p "$np" '(.nodes[] | select(.id == $id)).params = $p'
-                    engine_apply_all && {
-                        log_ok "凭据已重置，新链接如下："
-                        proto_build_uri "$nid"
-                        press_any_key
-                    }
+                    snap="$(db_snapshot_create)" || continue
+                    if db_mutate --arg id "$nid" --argjson p "$np" '(.nodes[] | select(.id == $id)).params = $p'; then
+                        if un_apply_or_rollback "$snap" "凭据已重置，新链接如下："; then
+                            proto_build_uri "$nid"
+                            press_any_key
+                        fi
+                    else
+                        db_snapshot_discard "$snap"
+                    fi
                 fi
                 ;;
             11)
@@ -594,24 +673,32 @@ node_manage_single() {
                 ;;
             12)
                 if confirm_yn "确定删除节点 ${nid} (端口 ${lport}, 备注: ${lnote}) 吗？" "n"; then
-                    db_mutate --arg id "$nid" '.nodes = [.nodes[] | select(.id != $id)]'
-                    fw_kill_port_conns "$lport"
-                    engine_apply_all && log_ok "节点 ${nid} 已删除。"
-                    return 0
+                    snap="$(db_snapshot_create)" || continue
+                    if db_mutate --arg id "$nid" '.nodes = [.nodes[] | select(.id != $id)]'; then
+                        if un_apply_or_rollback "$snap" "节点 ${nid} 已删除。"; then
+                            fw_kill_port_conns "$lport"
+                            return 0
+                        fi
+                    else
+                        db_snapshot_discard "$snap"
+                    fi
                 fi
                 ;;
             13)
                 if [ "$proto" = "vless-reality" ]; then
                     local cur_sni
                     cur_sni="$(printf '%s' "$nj" | jq -r '.params.sni // "www.microsoft.com"')"
-                    proto_pick_reality_sni "$cur_sni"
-                    db_mutate --arg id "$nid" --arg sni "$LSB_PICKED_SNI" \
-                        '(.nodes[] | select(.id == $id)).params.sni = $sni'
-                    engine_apply_all && {
-                        log_ok "已更换 Reality 伪装域名为 ${LSB_PICKED_SNI}，更新后链接："
-                        proto_build_uri "$nid"
-                        press_any_key
-                    }
+                    proto_pick_reality_sni "$cur_sni" || continue
+                    snap="$(db_snapshot_create)" || continue
+                    if db_mutate --arg id "$nid" --arg sni "$LSB_PICKED_SNI" \
+                        '(.nodes[] | select(.id == $id)).params.sni = $sni'; then
+                        if un_apply_or_rollback "$snap" "已更换 Reality 伪装域名为 ${LSB_PICKED_SNI}，更新后链接："; then
+                            proto_build_uri "$nid"
+                            press_any_key
+                        fi
+                    else
+                        db_snapshot_discard "$snap"
+                    fi
                 fi
                 ;;
             0) return 0 ;;
@@ -619,7 +706,6 @@ node_manage_single() {
     done
 }
 
-# Print share link for chosen node (or all nodes)
 node_show_links_interactive() {
     node_list_table
     local cnt
@@ -628,7 +714,7 @@ node_show_links_interactive() {
 
     local pick="" nid=""
     printf '\n'
-    prompt_input pick "输入节点 ID（如 n01 或数字 1）查看单条链接，或输入 all 导出全部（回车返回）" ""
+    prompt_input pick "输入节点 ID（如 n01 或数字 1）查看单条链接，或输入 all 导出全部（回车返回）" "" || return 0
     [ -z "$pick" ] && return 0
 
     printf '\n'
@@ -651,16 +737,15 @@ node_show_links_interactive() {
     fi
 }
 
-# Standalone on-demand QR code generator menu action
 node_qr_interactive() {
     node_list_table
     local cnt
     cnt="$(db_get '.nodes | length')"
     [ "${cnt:-0}" -eq 0 ] && return 0
 
-    local pick="" nid="" uri
+    local pick="" nid="" uri=""
     printf '\n'
-    prompt_input pick "请输入要生成二维码的节点 ID（如 n01 或数字 1，回车返回）" ""
+    prompt_input pick "请输入要生成二维码的节点 ID（如 n01 或数字 1，回车返回）" "" || return 0
     [ -z "$pick" ] && return 0
 
     nid="$(db_resolve_node_id "$pick" 2>/dev/null || true)"
@@ -673,7 +758,6 @@ node_qr_interactive() {
     proto_render_qr "$uri"
 }
 
-# Clear Oversell & Traffic Allocation Dashboard (informational only, no forced master cutoff)
 dashboard_show_oversell() {
     quota_sync_counters >/dev/null 2>&1 || true
     local sj
@@ -709,21 +793,21 @@ dashboard_show_oversell() {
     [ "${hrday:-0}" -gt 0 ] && printf '账单重置日  : 每月 %s 日\n' "$hrday"
     printf '整机实耗流量: ↑上行 %s  |  ↓下行 %s  |  计费合计 %s\n' "$(format_bytes "$tup")" "$(format_bytes "$tdown")" "$(format_bytes "$tbill")"
 
-    if [ "$host_q" -gt 0 ]; then
+    if num_gt "$host_q" 0; then
         local oversell_pct real_pct
-        oversell_pct="$(awk -v a="$alloc" -v h="$host_q" 'BEGIN{ printf "%.1f", (a * 100.0) / h }')"
-        real_pct="$(awk -v u="$tbill" -v h="$host_q" 'BEGIN{ printf "%.1f", (u * 100.0) / h }')"
+        oversell_pct="$(LC_ALL=C awk -v a="$alloc" -v h="$host_q" 'BEGIN{ printf "%.1f", (a * 100.0) / h }')"
+        real_pct="$(LC_ALL=C awk -v u="$tbill" -v h="$host_q" 'BEGIN{ printf "%.1f", (u * 100.0) / h }')"
         printf '本机月参考额: %s\n' "$(format_bytes "$host_q")"
-        if [ "$alloc" -le "$host_q" ]; then
+        if num_le "$alloc" "$host_q"; then
             printf '已分配总配额: %s  (剩余未分配: %s | 分配率 %s%%，另有 %s 条不限流量节点)\n' \
-                "$(format_bytes "$alloc")" "$(format_bytes $((host_q - alloc)))" "$oversell_pct" "$unlim"
+                "$(format_bytes "$alloc")" "$(format_bytes "$(num_sub "$host_q" "$alloc")")" "$oversell_pct" "$unlim"
         else
             printf '已分配总配额: %s  (%s已超售 %s | 名义超售率 %s%%%s，另有 %s 条不限流量节点)\n' \
-                "$(format_bytes "$alloc")" "$C_YELLOW" "$(format_bytes $((alloc - host_q)))" "$oversell_pct" "$C_RESET" "$unlim"
+                "$(format_bytes "$alloc")" "$C_YELLOW" "$(format_bytes "$(num_sub "$alloc" "$host_q")")" "$oversell_pct" "$C_RESET" "$unlim"
         fi
         printf '实际整机进度: %s  (已消耗参考总额 %s%%)\n' "$(progress_bar "$tbill" "$host_q" 20)" "$real_pct"
     else
-        printf '本机月参考额: 未设置（可在「系统与网络设置 -> 本机配置向导」中设置）\n'
+        printf '本机月参考额: 未设置（可在「4. 系统与网络设置 -> 本机配置向导」中设置）\n'
         printf '已分配总配额: %s  (另有 %s 条不限流量节点)\n' "$(format_bytes "$alloc")" "$unlim"
     fi
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # lxc-singbox - menu.sh
-# Clean, human-friendly interactive menu system launched via `lsb`.
+# Clean, unified 6-section interactive menu launched via `lsb`.
 
 menu_header() {
     local ver pid rss ram_tot ram_used cn_mode nact ntot host fw_st sname max_p hq_gb hbw
@@ -32,7 +32,7 @@ menu_header() {
     fw_probe_caps 0
     fw_st="$FW_BACKEND"
 
-    local port_info="${nact}/${ntot}"
+    local port_info="活跃 ${nact}/${ntot}"
     if [ "${max_p:-0}" -gt 0 ]; then
         local rem_p=$((max_p - ntot))
         [ "$rem_p" -lt 0 ] && rem_p=0
@@ -48,13 +48,20 @@ menu_header() {
     printf '  内核: sing-box %s [%b]   对外地址: %s\n' "$ver" "$pid" "$host"
     printf '  节点: %s   总流量: %s   总带宽: %s\n' \
         "$port_info" \
-        "$( [ "$(awk -v g="$hq_gb" 'BEGIN{print (g>0?1:0)}')" = "1" ] && echo "${hq_gb}GB" || echo "未设" )" \
+        "$( num_gt "$hq_gb" 0 && echo "${hq_gb}GB" || echo "未设" )" \
         "$( [ "${hbw:-0}" -gt 0 ] && echo "${hbw}Mbps" || echo "未设" )"
     printf '  落地防护: %b\n' "$cn_mode"
     hr
 }
 
-# First-run interactive server configuration wizard (also re-runnable anytime from System menu)
+# Validate custom public_host (empty, domain name, or single IPv4/IPv6 without CIDR)
+menu_valid_public_host() {
+    local h="${1:-}"
+    [ -z "$h" ] && return 0
+    case "$h" in */*) return 1 ;; esac
+    is_valid_hostname "$h" || is_valid_ip_or_cidr "$h"
+}
+
 menu_first_run_wizard() {
     local is_rerun="${1:-0}"
     printf '\n'
@@ -80,47 +87,53 @@ menu_first_run_wizard() {
     cur_rday="$(db_get '.meta.host_reset_day // 0')"
     cur_cn="$(db_get '.security.cn_block_mode // "off"')"
 
-    # Refresh public IP if missing
     if [ -z "$cur_v4" ] && [ -z "$cur_v6" ]; then
         log_info "正在探测本机公网 IP..."
         cur_v4="$(os_detect_ipv4 2>/dev/null || true)"
         cur_v6="$(os_detect_ipv6 2>/dev/null || true)"
-        db_mutate --arg v4 "$cur_v4" --arg v6 "$cur_v6" '.meta.ipv4 = $v4 | .meta.ipv6 = $v6' >/dev/null 2>&1 || true
+        [ -n "$cur_v4" ] && db_mutate --arg v4 "$cur_v4" '.meta.ipv4 = $v4' >/dev/null 2>&1 || true
+        [ -n "$cur_v6" ] && db_mutate --arg v6 "$cur_v6" '.meta.ipv6 = $v6' >/dev/null 2>&1 || true
     fi
 
-    local new_name new_host new_maxp new_qgb new_bw new_rday
+    local new_name="" new_host="" new_maxp="" new_qgb="" new_bw="" new_rday=""
     printf '\n%s[步骤 1/8] 本机名称标识（仅本机展示用，如 LA-NTT-9929）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_name "本机名称" "$cur_name"
+    prompt_input new_name "本机名称" "$cur_name" || return 0
 
     printf '\n%s[步骤 2/8] 对外连接地址（自动探测 IPv4=%s | IPv6=%s）%s\n' "$C_CYAN" "${cur_v4:-无}" "${cur_v6:-无}" "$C_RESET"
-    prompt_input new_host "自定义对外域名或共享 NAT IP（直接回车使用探测 IP）" "$cur_host"
-
-    printf '\n%s[步骤 3/8] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_maxp "剩余可用端口映射数量" "$cur_maxp"
-    is_uint "$new_maxp" || new_maxp="0"
-
-    printf '\n%s[步骤 4/8] 本机月总流量套餐 GB（仅用于展示剩余未分配流量与超售率，0=不限）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_qgb "服务器月总流量 (GB)" "$cur_qgb"
-    is_nonneg_float "$new_qgb" || new_qgb="0"
-
-    printf '\n%s[步骤 5/8] 本机总带宽 Mbps（如 500、1000，创建节点限速时作为参考，0=不限）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_bw "服务器总带宽 (Mbps)" "$cur_bw"
-    is_uint "$new_bw" || new_bw="0"
-
-    printf '\n%s[步骤 6/8] 本机账单每月流量重置日（1-28，创建节点时自动作为默认重置日，0=不设置）%s\n' "$C_CYAN" "$C_RESET"
-    prompt_input new_rday "流量重置日期 (1-28)" "$cur_rday"
-    if ! is_uint "$new_rday" || [ "$new_rday" -gt 28 ]; then
-        new_rday="0"
+    prompt_input new_host "自定义对外域名或共享 NAT IP（直接回车使用探测 IP）" "$cur_host" || return 0
+    if ! menu_valid_public_host "$new_host"; then
+        log_warn "对外地址格式无效，保留原值 (${cur_host:-自动探测 IP})。"
+        new_host="$cur_host"
     fi
 
-    db_mutate \
+    printf '\n%s[步骤 3/8] 除去 SSH 映射后，供应商面板剩余可用的端口映射数量（如 10、20，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_maxp "剩余可用端口映射数量" "$cur_maxp" || return 0
+    new_maxp="$(norm_uint "$new_maxp" 2>/dev/null || echo 0)"
+
+    printf '\n%s[步骤 4/8] 本机月总流量套餐 GB（仅用于展示剩余未分配流量与超售率，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_qgb "服务器月总流量 (GB)" "$cur_qgb" || return 0
+    new_qgb="$(norm_float "$new_qgb" 2>/dev/null || echo 0)"
+
+    printf '\n%s[步骤 5/8] 本机总带宽 Mbps（如 500、1000，创建节点限速时作为参考，0=不限）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_bw "服务器总带宽 (Mbps)" "$cur_bw" || return 0
+    new_bw="$(norm_uint "$new_bw" 2>/dev/null || echo 0)"
+
+    printf '\n%s[步骤 6/8] 本机账单每月流量重置日（1-28，创建节点时自动作为默认重置日，0=不设置）%s\n' "$C_CYAN" "$C_RESET"
+    prompt_input new_rday "流量重置日期 (1-28)" "$cur_rday" || return 0
+    new_rday="$(norm_uint "$new_rday" 2>/dev/null || echo 0)"
+    [ "$new_rday" -gt 28 ] && new_rday="0"
+
+    if ! db_mutate \
         --arg sn "$new_name" \
         --arg ph "$new_host" \
         --argjson mp "$new_maxp" \
         --argjson qg "$new_qgb" \
         --argjson bw "$new_bw" \
         --argjson rd "$new_rday" \
-        '.meta.server_name = $sn | .meta.public_host = $ph | .meta.max_port_mappings = $mp | .meta.host_monthly_quota_gb = $qg | .meta.host_bandwidth_mbps = $bw | .meta.host_reset_day = $rd | .meta.initialized = true'
+        '.meta.server_name = $sn | .meta.public_host = $ph | .meta.max_port_mappings = $mp | .meta.host_monthly_quota_gb = $qg | .meta.host_bandwidth_mbps = $bw | .meta.host_reset_day = $rd | .meta.initialized = true'; then
+        log_err "保存本机基础配置失败。"
+        return 1
+    fi
 
     printf '\n%s[步骤 7/8] 纯落地防直连保护（屏蔽中国大陆 IPv4+IPv6 直连代理端口，自动保护 SSH）%s\n' "$C_CYAN" "$C_RESET"
     local cn_def="y"
@@ -130,27 +143,27 @@ menu_first_run_wizard() {
             fw_update_cn_lists || log_warn "拉取 CN IP 列表失败，可稍后在「3. 纯落地防直连」中重试。"
         fi
         if [ -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
-            db_mutate '.security.cn_block_mode = "blacklist"'
+            db_mutate '.security.cn_block_mode = "blacklist"' >/dev/null 2>&1 || true
             if confirm_yn "是否现在添加放行的白名单 IP（如你的中转机或个人固定 IP）？" "n"; then
-                local wip=""
-                prompt_input wip "输入白名单 IP 或 CIDR（多个用空格分隔，回车跳过）" ""
+                local wip="" _ip
+                prompt_input wip "输入白名单 IP 或 CIDR（多个用空格分隔，回车跳过）" "" || wip=""
+                set -f
                 for _ip in $wip; do
                     if is_valid_ip_or_cidr "$_ip"; then
-                        db_mutate --arg ip "$_ip" '.security.whitelist_ips = ((.security.whitelist_ips + [$ip]) | unique)'
+                        db_mutate --arg ip "$_ip" '.security.whitelist_ips = ((.security.whitelist_ips + [$ip]) | unique)' >/dev/null 2>&1 || true
                         log_ok "已添加白名单: $_ip"
                     else
                         log_warn "忽略无效 IP: $_ip"
                     fi
                 done
+                set +f
             fi
             fw_apply && log_ok "已开启「屏蔽中国 IP 直连」落地防护！"
         fi
     else
         if [ "$is_rerun" = "1" ] && [ "$cur_cn" != "off" ]; then
-            if confirm_yn "当前已开启落地防护 (${cur_cn})，是否保持原样？" "y"; then
-                :
-            else
-                db_mutate '.security.cn_block_mode = "off"'
+            if ! confirm_yn "当前已开启落地防护 (${cur_cn})，是否保持原样？" "y"; then
+                db_mutate '.security.cn_block_mode = "off"' >/dev/null 2>&1 || true
                 fw_apply || true
             fi
         fi
@@ -177,7 +190,7 @@ menu_nodes() {
         printf '  4) 生成节点二维码（按需单独生成）\n'
         printf '  0) 返回主菜单\n'
         local ch=""
-        prompt_input ch "请选择" "0"
+        prompt_input ch "请选择" "0" || return 0
         case "$ch" in
             1) node_add_interactive; press_any_key ;;
             2) node_manage_single ;;
@@ -198,31 +211,37 @@ menu_dashboard() {
         printf '  4) 查看各节点当前实时在线来源 IP\n'
         printf '  0) 返回主菜单\n'
         local ch=""
-        prompt_input ch "请选择" "0"
+        prompt_input ch "请选择" "0" || return 0
         case "$ch" in
             1) dashboard_show_oversell; press_any_key ;;
             2)
                 quota_sync_counters || true
-                if quota_process_monthly_resets || quota_evaluate_states; then
+                local need_apply=0
+                quota_process_monthly_resets && need_apply=1
+                quota_evaluate_states && need_apply=1
+                if [ "$need_apply" -eq 1 ]; then
                     engine_apply_all || true
+                    quota_kill_blocked_ports
                 fi
                 log_ok "流量已同步，到期与配额状态已更新。"
                 press_any_key
                 ;;
             3)
-                local cur_gb new_gb
+                local cur_gb new_gb=""
                 cur_gb="$(db_get '.meta.host_monthly_quota_gb // 0')"
-                prompt_input new_gb "请输入本机商家月总流量参考值 GB（0=取消参考值）" "$cur_gb"
-                if is_nonneg_float "$new_gb"; then
-                    db_mutate --argjson g "$new_gb" '.meta.host_monthly_quota_gb = $g'
-                    log_ok "已更新本机月套餐参考总额为 ${new_gb} GB。"
+                prompt_input new_gb "请输入本机商家月总流量参考值 GB（0=取消参考值）" "$cur_gb" || continue
+                new_gb="$(norm_float "$new_gb" 2>/dev/null || true)"
+                if [ -n "$new_gb" ]; then
+                    if db_mutate --argjson g "$new_gb" '.meta.host_monthly_quota_gb = $g'; then
+                        log_ok "已更新本机月套餐参考总额为 ${new_gb} GB。"
+                    fi
                 else
                     log_err "请输入有效非负数字。"
                 fi
                 press_any_key
                 ;;
             4)
-                printf '\n%s=== 各活跃节点当前在线来源 IP ===%s\n' "$C_BOLD" "$C_RESET"
+                printf '\n%s=== 各活跃节点当前实时在线来源 IP ===%s\n' "$C_BOLD" "$C_RESET"
                 local rows nid port lnote mip ips cnt
                 rows="$(jq -r '.nodes[]? | select(.enabled == true and (.status // "active") == "active") | "\(.id)\t\(.listen_port)\t\(.max_ips // 0)\t\(if (.local_note // "") == "" then "-" else .local_note end)"' "$LSB_DB_FILE")"
                 if [ -z "$rows" ]; then
@@ -252,17 +271,16 @@ EOF
     done
 }
 
-# Submenu 4: Pure Landing CN Blocking & Anti-Abuse Security
+# Submenu 3: Pure Landing CN Blocking & Anti-Abuse Security
 menu_security() {
     while true; do
-        local cn_mode wl_cnt blk_priv blk_smtp blk_cn_out ssh_ports cn_ts
+        local cn_mode wl_cnt blk_priv blk_smtp blk_cn_out ssh_ports
         cn_mode="$(db_get '.security.cn_block_mode // "off"')"
         wl_cnt="$(db_get '.security.whitelist_ips | length')"
-        blk_priv="$(db_get '.security.block_private_ssrf // true')"
-        blk_smtp="$(db_get '.security.block_smtp_outbound // true')"
-        blk_cn_out="$(db_get '.security.block_cn_outbound // false')"
+        blk_priv="$(db_get 'if .security.block_private_ssrf == null then true else .security.block_private_ssrf end')"
+        blk_smtp="$(db_get 'if .security.block_smtp_outbound == null then true else .security.block_smtp_outbound end')"
+        blk_cn_out="$(db_get 'if .security.block_cn_outbound == null then false else .security.block_cn_outbound end')"
         ssh_ports="$(db_get '(.security.ssh_ports // [22]) | map(tostring) | join(", ")')"
-        cn_ts="$(db_get '.security.cn_updated_at // 0')"
 
         printf '\n%s=== 3. 纯落地防直连与安全防护 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '当前入站模式 : %s   (白名单数量: %s, SSH 放行端口: %s)\n' "$cn_mode" "$wl_cnt" "$ssh_ports"
@@ -277,17 +295,21 @@ menu_security() {
         printf '  6) 切换出站防滥用开关（SSRF / SMTP / 禁回国出站）\n'
         printf '  0) 返回主菜单\n'
 
-        local ch=""
-        prompt_input ch "请选择" "0"
+        local ch="" snap=""
+        prompt_input ch "请选择" "0" || return 0
         case "$ch" in
             1)
                 if [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
                     log_info "首次启用需要下载中国大陆 IPv4+IPv6 段..."
                     fw_update_cn_lists || { press_any_key; continue; }
                 fi
-                db_mutate '.security.cn_block_mode = "blacklist"'
-                if fw_apply; then
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate '.security.cn_block_mode = "blacklist"' && fw_apply; then
+                    db_snapshot_discard "$snap"
                     log_ok "已开启「屏蔽中国 IP 直连」（仅作用于代理端口，SSH 端口 ${ssh_ports} 已自动保护）。"
+                else
+                    db_snapshot_restore "$snap"
+                    log_err "应用黑名单规则失败，已自动回滚。"
                 fi
                 press_any_key
                 ;;
@@ -297,13 +319,24 @@ menu_security() {
                     press_any_key
                     continue
                 fi
-                db_mutate '.security.cn_block_mode = "whitelist"'
-                fw_apply && log_ok "已开启「仅允许白名单 IP 连入」模式。"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate '.security.cn_block_mode = "whitelist"' && fw_apply; then
+                    db_snapshot_discard "$snap"
+                    log_ok "已开启「仅允许白名单 IP 连入」模式。"
+                else
+                    db_snapshot_restore "$snap"
+                    log_err "应用白名单规则失败，已自动回滚。"
+                fi
                 press_any_key
                 ;;
             3)
-                db_mutate '.security.cn_block_mode = "off"'
-                fw_apply && log_ok "已关闭入站地区限制。"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate '.security.cn_block_mode = "off"' && fw_apply; then
+                    db_snapshot_discard "$snap"
+                    log_ok "已关闭入站地区限制。"
+                else
+                    db_snapshot_restore "$snap"
+                fi
                 press_any_key
                 ;;
             4)
@@ -312,28 +345,41 @@ menu_security() {
                 [ "$wl_cnt" -eq 0 ] && printf '  (空)\n'
                 printf '\n  a) 添加 IP 或 CIDR    d) 删除 IP 或 CIDR    0) 返回\n'
                 local wa="" wip=""
-                prompt_input wa "请选择 [a/d/0]" "0"
+                prompt_input wa "请选择 [a/d/0]" "0" || continue
                 case "$wa" in
                     a|A)
-                        prompt_input wip "输入要放行的 IP 或 CIDR（如 1.2.3.4 或 10.0.0.0/24）" ""
+                        prompt_input wip "输入要放行的 IP 或 CIDR（如 1.2.3.4 或 10.0.0.0/24）" "" || continue
                         if is_valid_ip_or_cidr "$wip"; then
-                            db_mutate --arg ip "$wip" '.security.whitelist_ips = ((.security.whitelist_ips + [$ip]) | unique)'
-                            fw_apply && log_ok "已添加白名单: $wip"
+                            snap="$(db_snapshot_create)" || continue
+                            if db_mutate --arg ip "$wip" '.security.whitelist_ips = ((.security.whitelist_ips + [$ip]) | unique)' && fw_apply; then
+                                db_snapshot_discard "$snap"
+                                log_ok "已添加白名单: $wip"
+                            else
+                                db_snapshot_restore "$snap"
+                                log_err "加载白名单失败，已自动回滚。"
+                            fi
                         else
                             log_err "IP / CIDR 格式无效。"
                         fi
                         ;;
                     d|D)
-                        prompt_input wip "输入要移除的 IP 或 CIDR" ""
-                        db_mutate --arg ip "$wip" '.security.whitelist_ips = [.security.whitelist_ips[] | select(. != $ip)]'
-                        fw_apply && log_ok "已移除白名单: $wip"
+                        prompt_input wip "输入要移除的 IP 或 CIDR" "" || continue
+                        snap="$(db_snapshot_create)" || continue
+                        if db_mutate --arg ip "$wip" '.security.whitelist_ips = [.security.whitelist_ips[] | select(. != $ip)]' && fw_apply; then
+                            db_snapshot_discard "$snap"
+                            log_ok "已移除白名单: $wip"
+                        else
+                            db_snapshot_restore "$snap"
+                        fi
                         ;;
                 esac
                 press_any_key
                 ;;
             5)
                 if fw_update_cn_lists; then
-                    [ "$cn_mode" != "off" ] || [ "$blk_cn_out" = "true" ] && fw_apply
+                    if [ "$cn_mode" != "off" ] || [ "$blk_cn_out" = "true" ]; then
+                        fw_apply || true
+                    fi
                 fi
                 press_any_key
                 ;;
@@ -342,22 +388,37 @@ menu_security() {
                 printf '  2) 切换 禁止代理发 SMTP 垃圾邮件 (25/465/587)    [当前: %s]\n' "$blk_smtp"
                 printf '  3) 切换 禁止租户通过落地机出站访问中国大陆 IP     [当前: %s]\n' "$blk_cn_out"
                 local sc=""
-                prompt_input sc "请选择 [1-3, 0返回]" "0"
+                prompt_input sc "请选择 [1-3, 0返回]" "0" || continue
                 case "$sc" in
                     1)
-                        db_mutate '.security.block_private_ssrf = ((.security.block_private_ssrf // true) | not)'
-                        engine_apply_all && log_ok "已更新 SSRF 防护设置。"
+                        snap="$(db_snapshot_create)" || continue
+                        if db_mutate '.security.block_private_ssrf = ((if .security.block_private_ssrf == null then true else .security.block_private_ssrf end) | not)' && engine_apply_all; then
+                            db_snapshot_discard "$snap"
+                            log_ok "已更新 SSRF 防护设置。"
+                        else
+                            db_snapshot_restore "$snap"
+                        fi
                         ;;
                     2)
-                        db_mutate '.security.block_smtp_outbound = ((.security.block_smtp_outbound // true) | not)'
-                        fw_apply && log_ok "已更新 SMTP 出站拦截设置。"
+                        snap="$(db_snapshot_create)" || continue
+                        if db_mutate '.security.block_smtp_outbound = ((if .security.block_smtp_outbound == null then true else .security.block_smtp_outbound end) | not)' && fw_apply; then
+                            db_snapshot_discard "$snap"
+                            log_ok "已更新 SMTP 出站拦截设置。"
+                        else
+                            db_snapshot_restore "$snap"
+                        fi
                         ;;
                     3)
                         if [ "$blk_cn_out" != "true" ] && [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
                             fw_update_cn_lists || { press_any_key; continue; }
                         fi
-                        db_mutate '.security.block_cn_outbound = ((.security.block_cn_outbound // false) | not)'
-                        fw_apply && log_ok "已更新禁回国出站设置。"
+                        snap="$(db_snapshot_create)" || continue
+                        if db_mutate '.security.block_cn_outbound = ((if .security.block_cn_outbound == null then false else .security.block_cn_outbound end) | not)' && fw_apply; then
+                            db_snapshot_discard "$snap"
+                            log_ok "已更新禁回国出站设置。"
+                        else
+                            db_snapshot_restore "$snap"
+                        fi
                         ;;
                 esac
                 press_any_key
@@ -367,7 +428,7 @@ menu_security() {
     done
 }
 
-# Submenu 5: Network & System Settings
+# Submenu 4: Network & System Settings
 menu_system() {
     while true; do
         local pub_h v4 v6 ost lvl
@@ -387,32 +448,38 @@ menu_system() {
         printf '  4) 修改 sing-box 日志级别（disabled / error / warn / info）\n'
         printf '  5) 执行 LXC 温和网络参数优化（降低握手延迟/防空闲降速，自动跳过容器只读项）\n'
         printf '  6) 重新探测容器防火墙内核能力\n'
-        printf '  7) 重新运行本机初始化配置向导（端口数/总流量/总带宽/重置日/落地防护）\n'
+        printf '  7) 重新运行本机初始化配置向导（端口数/总流量/总带宽/重置日/落地防护/网络优化）\n'
         printf '  0) 返回主菜单\n'
 
         local ch=""
-        prompt_input ch "请选择" "0"
+        prompt_input ch "请选择" "0" || return 0
         case "$ch" in
             1)
                 local nh=""
-                prompt_input nh "输入对外域名或共享 NAT IP（输入 clear 清除并恢复自动探测 IP）" "$pub_h"
+                prompt_input nh "输入对外域名或共享 NAT IP（输入 clear 清除并恢复自动探测 IP）" "$pub_h" || continue
                 [ "$nh" = "clear" ] && nh=""
-                db_mutate --arg h "$nh" '.meta.public_host = $h'
-                log_ok "已更新对外地址为: ${nh:-自动探测 IP}"
+                if menu_valid_public_host "$nh"; then
+                    if db_mutate --arg h "$nh" '.meta.public_host = $h'; then
+                        log_ok "已更新对外地址为: ${nh:-自动探测 IP}"
+                    fi
+                else
+                    log_err "地址格式无效，请输入合法域名或 IP（不含 http:// 或端口）。"
+                fi
                 press_any_key
                 ;;
             2)
                 log_info "正在探测公网 IP..."
                 v4="$(os_detect_ipv4 2>/dev/null || true)"
                 v6="$(os_detect_ipv6 2>/dev/null || true)"
-                db_mutate --arg v4 "$v4" --arg v6 "$v6" '.meta.ipv4 = $v4 | .meta.ipv6 = $v6'
+                [ -n "$v4" ] && db_mutate --arg v4 "$v4" '.meta.ipv4 = $v4' >/dev/null 2>&1 || true
+                [ -n "$v6" ] && db_mutate --arg v6 "$v6" '.meta.ipv6 = $v6' >/dev/null 2>&1 || true
                 log_ok "探测完成：IPv4=${v4:-无} | IPv6=${v6:-无}"
                 press_any_key
                 ;;
             3)
                 printf '  1) auto (默认)  2) ipv4_only  3) ipv6_only  4) prefer_ipv4  5) prefer_ipv6\n'
-                local oc="" ns="auto"
-                prompt_input oc "请选择 [1-5]" "1"
+                local oc="" ns="auto" snap=""
+                prompt_input oc "请选择 [1-5]" "1" || continue
                 case "$oc" in
                     2) ns="ipv4_only" ;;
                     3) ns="ipv6_only" ;;
@@ -420,25 +487,36 @@ menu_system() {
                     5) ns="prefer_ipv6" ;;
                     *) ns="auto" ;;
                 esac
-                db_mutate --arg s "$ns" '.meta.outbound_strategy = $s'
-                engine_apply_all && log_ok "出站策略已切换为 ${ns}。"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg s "$ns" '.meta.outbound_strategy = $s' && engine_apply_all; then
+                    db_snapshot_discard "$snap"
+                    log_ok "出站策略已切换为 ${ns}。"
+                else
+                    db_snapshot_restore "$snap"
+                    log_err "切换出站策略失败，已回滚。"
+                fi
                 press_any_key
                 ;;
             4)
                 printf '  1) disabled (最省内存/磁盘)  2) error (推荐)  3) warn  4) info\n'
-                local lc="" nl="error"
-                prompt_input lc "请选择 [1-4]" "2"
+                local lc="" nl="error" snap=""
+                prompt_input lc "请选择 [1-4]" "2" || continue
                 case "$lc" in
                     1) nl="disabled" ;;
                     3) nl="warn" ;;
                     4) nl="info" ;;
                     *) nl="error" ;;
                 esac
-                db_mutate --arg l "$nl" '.meta.log_level = $l'
-                engine_apply_all && log_ok "日志级别已设为 ${nl}。"
+                snap="$(db_snapshot_create)" || continue
+                if db_mutate --arg l "$nl" '.meta.log_level = $l' && engine_apply_all; then
+                    db_snapshot_discard "$snap"
+                    log_ok "日志级别已设为 ${nl}。"
+                else
+                    db_snapshot_restore "$snap"
+                fi
                 press_any_key
                 ;;
-            5) os_apply_lxc_safe_tuning; press_any_key ;;
+            5) os_apply_lxc_safe_tuning 0; press_any_key ;;
             6)
                 fw_probe_caps 1
                 log_ok "当前防火墙能力: $(fw_cap_summary)"
@@ -450,16 +528,16 @@ menu_system() {
     done
 }
 
-# Submenu 6: Backup & Migration
+# Submenu 5: Backup & Migration
 menu_backup() {
     while true; do
         printf '\n%s=== 5. 备份与换鸡迁移 ===%s\n' "$C_BOLD" "$C_RESET"
-        printf '  1) 立即创建完整备份（含用户、节点、本机备注、流量快照、证书）\n'
+        printf '  1) 立即创建完整备份（含节点、本机备注、流量快照、证书）\n'
         printf '  2) 从备份文件恢复 / 迁移到新机器\n'
         printf '  3) 查看本地备份列表\n'
         printf '  0) 返回主菜单\n'
         local ch=""
-        prompt_input ch "请选择" "0"
+        prompt_input ch "请选择" "0" || return 0
         case "$ch" in
             1) backup_create; press_any_key ;;
             2) backup_restore; press_any_key ;;
@@ -469,9 +547,9 @@ menu_backup() {
     done
 }
 
-# Self-update lsb script modules from GitHub (validates POSIX syntax before swap)
+# Atomic, lock-protected self-update (stages inside $LSB_LIB_DIR for same-FS atomic mv + refreshes service/cron)
 lsb_self_update() {
-    local remote_ver tmp_dir mod f
+    local remote_ver tmp_dir mod
     log_info "正在检查 lxc-singbox 脚本更新..."
     remote_ver="$(http_get "${LSB_RAW_BASE}/lib/core.sh" 15 2>/dev/null | awk -F'"' '/^LSB_VERSION=/{print $2; exit}')"
     if [ -z "$remote_ver" ]; then
@@ -490,17 +568,22 @@ lsb_self_update() {
         fi
     fi
 
-    tmp_dir="$(mktemp -d)" || return 1
+    lsb_lock_acquire 15 || return 1
+    mkdir -p "$LSB_LIB_DIR" "$(dirname "$LSB_BIN_PATH")"
+    tmp_dir="$(mktemp -d "${LSB_LIB_DIR}/.upd.XXXXXX")" || { lsb_lock_release; return 1; }
     mkdir -p "${tmp_dir}/lib"
+
     local modules="core.sh os.sh db.sh engine.sh firewall.sh protocol.sh quota.sh user_node.sh backup.sh menu.sh"
     for mod in $modules; do
         if ! http_download "${LSB_RAW_BASE}/lib/${mod}" "${tmp_dir}/lib/${mod}" 15; then
             rm -rf "$tmp_dir"
+            lsb_lock_release
             log_err "下载模块 ${mod} 失败，已放弃更新。"
             return 1
         fi
         if ! sh -n "${tmp_dir}/lib/${mod}" 2>/dev/null; then
             rm -rf "$tmp_dir"
+            lsb_lock_release
             log_err "模块 ${mod} 语法校验失败，已放弃更新。"
             return 1
         fi
@@ -508,24 +591,37 @@ lsb_self_update() {
 
     if ! http_download "${LSB_RAW_BASE}/bin/lsb" "${tmp_dir}/lsb" 15 || ! sh -n "${tmp_dir}/lsb" 2>/dev/null; then
         rm -rf "$tmp_dir"
+        lsb_lock_release
         log_err "下载主入口 lsb 失败或校验失败，已放弃更新。"
         return 1
     fi
 
-    mkdir -p "$LSB_LIB_DIR"
     for mod in $modules; do
         chmod 644 "${tmp_dir}/lib/${mod}"
         mv -f "${tmp_dir}/lib/${mod}" "${LSB_LIB_DIR}/${mod}"
     done
-    chmod 755 "${tmp_dir}/lsb"
-    mv -f "${tmp_dir}/lsb" "$LSB_BIN_PATH"
+    local bin_tmp
+    bin_tmp="$(mktemp "$(dirname "$LSB_BIN_PATH")/.lsb.XXXXXX")"
+    cp "${tmp_dir}/lsb" "$bin_tmp"
+    chmod 755 "$bin_tmp"
+    mv -f "$bin_tmp" "$LSB_BIN_PATH"
     rm -rf "$tmp_dir"
+
+    # Refresh service unit & cron definitions to match updated release
+    # shellcheck disable=SC1090
+    . "${LSB_LIB_DIR}/os.sh"
+    # shellcheck disable=SC1090
+    . "${LSB_LIB_DIR}/engine.sh"
+    os_detect
+    engine_install_service >/dev/null 2>&1 || true
+    os_install_cron_jobs >/dev/null 2>&1 || true
+    lsb_lock_release
 
     log_ok "脚本已成功更新至 v${remote_ver}！请重新输入 lsb 运行新版本。"
     exit 0
 }
 
-# Full uninstall of everything (double confirmation + separate double confirmation for auto-installed deps)
+# Full uninstall of everything (double confirmation + separate double confirmation for safe auto-installed deps)
 lsb_full_uninstall() {
     local tracked_pkgs
     tracked_pkgs="$(pkg_list_tracked_present | tr '\n' ' ' | sed 's/ *$//')"
@@ -537,20 +633,18 @@ lsb_full_uninstall() {
     printf '  1. 停止并删除系统服务 (%s) 与定时/开机任务\n' "$LSB_SVC_NAME"
     printf '  2. 删除独立防火墙表 (table inet %s) 及规则文件（不影响宿主机其他规则）\n' "$LSB_NFT_TABLE"
     printf '  3. 删除 sing-box 内核、脚本库与快捷命令 (%s, %s)\n' "$LSB_LIB_DIR" "$LSB_BIN_PATH"
-    printf '  4. 删除所有配置、用户数据库、证书、日志与备份 (%s, %s)\n' "$LSB_ETC_DIR" "$LSB_LOG_DIR"
+    printf '  4. 删除所有配置、节点数据库、证书、日志与备份 (%s, %s)\n' "$LSB_ETC_DIR" "$LSB_LOG_DIR"
     printf '  5. 移除专用低权限系统用户 (%s)\n' "$LSB_SVC_USER"
     if [ -n "$tracked_pkgs" ]; then
-        printf '  6. 可选清理脚本自动安装的依赖包: %s%s%s\n' "$C_YELLOW" "$tracked_pkgs" "$C_RESET"
+        printf '  6. 可选安全清理脚本自动安装的依赖包: %s%s%s\n' "$C_YELLOW" "$tracked_pkgs" "$C_RESET"
     fi
     printf '\n'
 
-    # Confirmation 1
     if ! confirm_yn "第一次确认：确定要彻底卸载整个脚本与全部数据吗？（建议先备份）" "n"; then
         log_info "已取消卸载。"
         return 0
     fi
 
-    # Confirmation 2 (typed keyword to prevent accidents)
     local word=""
     printf '第二次确认：请输入大写 UNINSTALL 以执行彻底卸载: '
     IFS= read -r word || word=""
@@ -559,10 +653,9 @@ lsb_full_uninstall() {
         return 0
     fi
 
-    # Separate double confirmation for removing auto-installed packages (e.g. jq, nftables, qrencode)
     local remove_pkgs=0
     if [ -n "$tracked_pkgs" ]; then
-        printf '\n检测到以下软件包由本脚本自动安装（系统原本未安装）：\n  %s%s%s\n' "$C_YELLOW" "$tracked_pkgs" "$C_RESET"
+        printf '\n检测到以下软件包由本脚本自动安装（系统原本未安装，且卸载前会自动检查反向依赖防止误删）：\n  %s%s%s\n' "$C_YELLOW" "$tracked_pkgs" "$C_RESET"
         if confirm_yn "是否一并卸载这些自动安装的依赖包？" "n"; then
             local pword=""
             printf '请再次输入 YES 确认卸载上述依赖包（回车跳过卸载依赖）: '
@@ -592,14 +685,14 @@ lsb_full_uninstall() {
 
     log_info "正在删除程序文件、数据目录与系统用户..."
     os_remove_service_user
-    rm -rf "$LSB_ETC_DIR" "$LSB_LIB_DIR" "$LSB_LOG_DIR" "$LSB_RUN_DIR"
-    rm -f "$LSB_BIN_PATH"
+    rm -rf "$LSB_ETC_DIR" "$LSB_LIB_DIR" "$LSB_LOG_DIR" "$LSB_RUN_DIR" "/tmp/lxc-singbox.lock"
+    rm -f "$LSB_BIN_PATH" "/run/${LSB_SVC_NAME}.pid"
 
     printf '\n%s[完成] lxc-singbox 及相关环境已彻底卸载清理完毕！%s\n' "$C_GREEN" "$C_RESET"
     exit 0
 }
 
-# Submenu 7: Kernel & Script Maintenance
+# Submenu 6: Kernel & Script Maintenance
 menu_maintenance() {
     while true; do
         printf '\n%s=== 6. 内核与脚本维护 ===%s\n' "$C_BOLD" "$C_RESET"
@@ -610,12 +703,12 @@ menu_maintenance() {
         printf '  5) 检查并更新 sing-box 内核（失败自动回滚）\n'
         printf '  6) 检查并更新 lsb 管理脚本\n'
         printf '  7) 重装 / 修复系统服务与内存限制 (GOMEMLIMIT)\n'
-        printf '  8) 仅卸载 sing-box 内核（保留用户与节点数据）\n'
+        printf '  8) 仅卸载 sing-box 内核（保留节点数据）\n'
         printf '  9) %s彻底卸载脚本及全部环境（含自动安装依赖清理）%s\n' "$C_RED" "$C_RESET"
         printf '  0) 返回主菜单\n'
 
         local ch=""
-        prompt_input ch "请选择" "0"
+        prompt_input ch "请选择" "0" || return 0
         case "$ch" in
             1) engine_show_status; press_any_key ;;
             2) engine_restart && log_ok "sing-box 已重启。"; press_any_key ;;
@@ -639,10 +732,8 @@ menu_maintenance() {
     done
 }
 
-# Main interactive loop launched by `lsb`
 menu_main() {
-    # Run first-time host setup wizard automatically once
-    if [ "$(db_get '.meta.initialized // false' 2>/dev/null || echo "false")" != "true" ]; then
+    if [ "$(db_get 'if .meta.initialized == null then false else .meta.initialized end' 2>/dev/null || echo "false")" != "true" ]; then
         menu_first_run_wizard 0
     fi
 
@@ -658,7 +749,7 @@ menu_main() {
         hr
 
         local ch=""
-        prompt_input ch "请输入菜单编号 [0-6]" "0"
+        prompt_input ch "请输入菜单编号 [0-6]" "0" || { printf '\n已退出。\n'; exit 0; }
         case "$ch" in
             1) menu_nodes ;;
             2) menu_dashboard ;;

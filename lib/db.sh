@@ -1,31 +1,38 @@
 #!/bin/sh
 # lxc-singbox - db.sh
-# Atomic JSON database operations (/etc/lxc-singbox/db.json) with snapshot rollback
-# and tenant/oversell analytics.
+# Atomic, lock-protected JSON database (/etc/lxc-singbox/db.json, schema v2)
+# with one-time migration, compact n01 IDs, snapshot rollback, and oversell analytics.
 
 db_init() {
     mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR" "$LSB_NFT_DIR" "$LSB_BACKUP_DIR" "$LSB_LOG_DIR"
     chmod 700 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_BACKUP_DIR" 2>/dev/null || true
 
     if [ -f "$LSB_DB_FILE" ] && jq -e '.schema_version' "$LSB_DB_FILE" >/dev/null 2>&1; then
-        # Seamless schema migration for v1.3.0 unified node/tenant model
-        db_mutate '
-            .meta.server_name //= "" |
-            .meta.max_port_mappings //= 0 |
-            .meta.host_bandwidth_mbps //= 0 |
-            .meta.host_reset_day //= 0 |
-            .meta.lxc_tcp_tune //= false |
-            .meta.initialized //= false |
-            ((.users // []) | map({(.id): .}) | add // {}) as $umap |
-            .nodes = [
-                (.nodes // [])[] |
-                ($umap[.user_id // ""] // null) as $u |
-                (if ((.local_note // "") == "" and $u != null) then
-                    .local_note = (if ($u.local_note // "") != "" then $u.local_note else ($u.name // "") end)
-                 else . end) |
-                (if ($u != null and $u.enabled == false) then .enabled = false else . end)
-            ]
-        ' >/dev/null 2>&1 || true
+        local sv
+        sv="$(jq -r '.schema_version // 1' "$LSB_DB_FILE" 2>/dev/null || echo 1)"
+        # One-time migration from v1 -> v2 (never re-runs or overwrites user edits on subsequent launches!)
+        if is_uint "$sv" && [ "$sv" -lt 2 ]; then
+            db_mutate '
+                .schema_version = 2 |
+                .meta.server_name //= "" |
+                .meta.max_port_mappings //= 0 |
+                .meta.host_bandwidth_mbps //= 0 |
+                .meta.host_reset_day //= 0 |
+                .meta.lxc_tcp_tune //= false |
+                .meta.initialized //= false |
+                ((.users // []) | map({(.id): .}) | add // {}) as $umap |
+                .nodes = [
+                    (.nodes // [])[] |
+                    ($umap[.user_id // ""] // null) as $u |
+                    (if ((.local_note // "") == "" and $u != null) then
+                        .local_note = (if ($u.local_note // "") != "" then $u.local_note else ($u.name // "") end)
+                     else . end) |
+                    (if ($u != null and $u.enabled == false) then .enabled = false else . end) |
+                    del(.user_id)
+                ] |
+                .users = []
+            ' >/dev/null 2>&1 || true
+        fi
         return 0
     fi
 
@@ -39,6 +46,7 @@ db_init() {
     local default_log="error"
     [ "$ram_mb" -le 96 ] && default_log="disabled"
 
+    lsb_lock_acquire 10 || return 1
     jq -n \
         --argjson now "$now" \
         --argjson ram "$ram_mb" \
@@ -46,7 +54,7 @@ db_init() {
         --arg log_level "$default_log" \
         --argjson ssh_ports "$ssh_ports_json" \
         '{
-            schema_version: 1,
+            schema_version: 2,
             meta: {
                 server_name: $hname,
                 public_host: "",
@@ -77,34 +85,53 @@ db_init() {
             users: [],
             nodes: []
         }' | atomic_write_file "$LSB_DB_FILE" 600
+    local rc=$?
+    lsb_lock_release
+    return "$rc"
 }
 
-# Keep safe no-op for backward compatibility (v1.3.0 nodes are self-contained without user_id dependency)
-db_repair_orphan_nodes() {
-    return 1
+db_repair_orphan_nodes() { return 1; }
+
+# Validate db.json structural and security invariants (used by db_mutate and backup_restore)
+db_validate_file() {
+    local f="$1"
+    jq -e '
+        (.schema_version | type == "number") and
+        (.nodes | type == "array") and
+        (.security | type == "object") and
+        all(.nodes[]?;
+            (.id | type == "string" and test("^[A-Za-z0-9_]+$")) and
+            (.listen_port | type == "number" and . >= 1 and . <= 65535)
+        ) and
+        all((.security.ssh_ports // [])[]; type == "number" and . >= 1 and . <= 65535)
+    ' "$f" >/dev/null 2>&1
 }
 
-# Read-only jq query against db.json
 db_get() {
     jq -r "$@" "$LSB_DB_FILE"
 }
 
-# Atomic mutation: db_mutate [jq args...] '<filter>'
+# Lock-protected atomic mutation: db_mutate [jq args...] '<filter>'
 db_mutate() {
-    local dir tmp
+    local dir tmp rc=0
+    lsb_lock_acquire 10 || return 1
     dir="$(dirname "$LSB_DB_FILE")"
-    tmp="$(mktemp "${dir}/.db.tmp.XXXXXX")" || return 1
-    if ! jq "$@" "$LSB_DB_FILE" > "$tmp"; then
+    tmp="$(mktemp "${dir}/.db.tmp.XXXXXX")" || { lsb_lock_release; return 1; }
+    if ! jq "$@" "$LSB_DB_FILE" > "$tmp" 2>/dev/null; then
         rm -f "$tmp"
+        lsb_lock_release
         return 1
     fi
-    if ! jq -e '.schema_version and (.users | type == "array") and (.nodes | type == "array")' "$tmp" >/dev/null 2>&1; then
+    if ! db_validate_file "$tmp"; then
         rm -f "$tmp"
+        lsb_lock_release
         log_err "数据库写入校验失败，已自动放弃本次变更。"
         return 1
     fi
     chmod 600 "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$LSB_DB_FILE"
+    mv -f "$tmp" "$LSB_DB_FILE" || rc=1
+    lsb_lock_release
+    return "$rc"
 }
 
 # Generate next compact node ID: n01, n02, ... (compatible with legacy n_001 numbering)
@@ -118,19 +145,18 @@ db_next_id() {
     printf '%s%02d\n' "$prefix" "$((max_num + 1))"
 }
 
-# Resolve shorthand node selector: accepts "n01", "N01", "1", "01", or legacy "n_001"
+# Resolve shorthand node selector: accepts "n01", "N01", "1", "01", "010" (base-10 safe!), or legacy "n_001"
 db_resolve_node_id() {
     local inp="$1"
     [ -z "$inp" ] && return 1
-    # Exact match first
     if jq -e --arg id "$inp" '.nodes[]? | select(.id == $id)' "$LSB_DB_FILE" >/dev/null 2>&1; then
         printf '%s\n' "$inp"
         return 0
     fi
-    # Numeric shorthand (e.g. "1" -> "n01" or "n_001")
-    local num
-    num="$(printf '%s' "$inp" | sed 's/^[nN]_\{0,1\}//')"
-    if is_uint "$num"; then
+    local raw_num num
+    raw_num="$(printf '%s' "$inp" | sed 's/^[nN]_\{0,1\}//')"
+    num="$(norm_uint "$raw_num" 2>/dev/null || true)"
+    if [ -n "$num" ] && [ "$num" -ge 1 ]; then
         local c1 c2
         c1="$(printf 'n%02d' "$num")"
         c2="$(printf 'n_%03d' "$num")"
@@ -146,7 +172,6 @@ db_resolve_node_id() {
     return 1
 }
 
-# Snapshot db.json before multi-step mutations
 db_snapshot_create() {
     local snap
     snap="$(mktemp "${LSB_ETC_DIR}/.snap.XXXXXX")" || return 1
@@ -167,7 +192,6 @@ db_snapshot_discard() {
     [ -n "$snap" ] && rm -f "$snap"
 }
 
-# Resolve effective connection host for exported share links
 db_effective_host() {
     jq -r '
         if (.meta.public_host // "") != "" then .meta.public_host
@@ -178,8 +202,6 @@ db_effective_host() {
     ' "$LSB_DB_FILE"
 }
 
-# Compute billed bytes for a node JSON expression (supports billing_mode: both | out_only)
-# Used consistently across UI, quota sync, and oversell dashboard.
 db_oversell_stats_json() {
     jq '
         def billed:
@@ -187,8 +209,6 @@ db_oversell_stats_json() {
              else ((.used_up_bytes // 0) + (.used_down_bytes // 0)) end)
             * (.rate_multiplier // 1.0);
         {
-            user_total: (.users | length),
-            user_enabled: ([.users[] | select(.enabled == true)] | length),
             node_total: (.nodes | length),
             node_active: ([.nodes[] | select(.enabled == true and (.status // "active") == "active")] | length),
             node_disabled: ([.nodes[] | select(.enabled != true or (.status // "active") != "active")] | length),

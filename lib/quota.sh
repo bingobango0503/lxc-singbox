@@ -1,9 +1,10 @@
 #!/bin/sh
 # lxc-singbox - quota.sh
 # Periodic traffic sync, monthly billing reset, hard quota & expiry enforcement,
-# online IP limit patrol, and boot-time recovery. Runs cleanly in <200ms with 0MB resident RAM.
+# and boot-time recovery. Runs cleanly in <200ms with 0MB resident RAM.
 
-# Sync current kernel nftables/iptables byte counters into db.json without losing or double-counting
+LSB_NEWLY_BLOCKED_PORTS=""
+
 quota_sync_counters() {
     [ ! -f "$LSB_DB_FILE" ] && return 0
     local cjson
@@ -31,9 +32,8 @@ quota_sync_counters() {
     '
 }
 
-# Perform monthly traffic reset for nodes whose reset_day (1-28) has arrived in the current YYYY-MM
 quota_process_monthly_resets() {
-    [ ! -f "$LSB_DB_FILE" ] && return 0
+    [ ! -f "$LSB_DB_FILE" ] && return 1
     local ym dom changed
     ym="$(today_ym)"
     dom="$(today_dom)"
@@ -60,8 +60,10 @@ quota_process_monthly_resets() {
     return 0
 }
 
-# Evaluate expiry dates and traffic quotas; mark status & return 0 if any state changed
+# Evaluate expiry dates & traffic quotas. Records newly blocked ports in LSB_NEWLY_BLOCKED_PORTS
+# so callers kill stale conntrack sessions AFTER engine_apply_all closes the port!
 quota_evaluate_states() {
+    LSB_NEWLY_BLOCKED_PORTS=""
     [ ! -f "$LSB_DB_FILE" ] && return 1
     local today changed_ports
     today="$(today_ymd)"
@@ -97,14 +99,13 @@ quota_evaluate_states() {
                 .status = "active" | .status_reason = ""
             else . end
         ]
-    '
+    ' || return 1
 
-    # Kill existing conntrack flows on newly blocked ports
     local port st
     while IFS='	' read -r port st; do
         [ -z "$port" ] && continue
         if [ "$st" != "active" ]; then
-            fw_kill_port_conns "$port"
+            LSB_NEWLY_BLOCKED_PORTS="${LSB_NEWLY_BLOCKED_PORTS} ${port}"
         fi
     done <<EOF
 $changed_ports
@@ -112,17 +113,24 @@ EOF
     return 0
 }
 
-# Real-time IP slot limiting is enforced directly in kernel nftables (`size N` dynamic sets).
-# Keep this hook as a safe no-op for backward compatibility.
+quota_kill_blocked_ports() {
+    local p
+    for p in $LSB_NEWLY_BLOCKED_PORTS; do
+        fw_kill_port_conns "$p"
+    done
+    LSB_NEWLY_BLOCKED_PORTS=""
+}
+
 quota_patrol_online_ips() {
     return 0
 }
 
-# Entrypoint for periodic 5-minute cron task (`lsb __cron`)
 quota_run_cron() {
     [ ! -f "$LSB_DB_FILE" ] && return 0
     lsb_lock_acquire 10 || return 0
-    trap 'lsb_lock_release' EXIT INT TERM
+    trap 'lsb_lock_release' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     os_detect
     engine_trim_log
@@ -136,40 +144,54 @@ quota_run_cron() {
         need_apply=1
     fi
 
-    # Weekly CN IP auto-refresh (if enabled and > 7 days old)
-    local cn_mode cn_auto cn_ts now
+    # Weekly CN IP auto-refresh (covers both inbound blacklist AND outbound block_cn_outbound)
+    local cn_mode blk_cn_out cn_auto cn_ts now
     cn_mode="$(db_get '.security.cn_block_mode // "off"')"
-    cn_auto="$(db_get '.security.cn_auto_update // true')"
+    blk_cn_out="$(db_get 'if .security.block_cn_outbound == null then false else .security.block_cn_outbound end')"
+    cn_auto="$(db_get 'if .security.cn_auto_update == null then true else .security.cn_auto_update end')"
     cn_ts="$(db_get '.security.cn_updated_at // 0')"
+    cn_ts="$(norm_uint "$cn_ts" 2>/dev/null || echo 0)"
     now="$(date +%s)"
-    if [ "$cn_mode" = "blacklist" ] && [ "$cn_auto" = "true" ] && [ $((now - cn_ts)) -gt 604800 ]; then
-        if fw_update_cn_lists >/dev/null 2>&1; then
-            need_apply=1
+    if [ "$cn_auto" = "true" ] && { [ "$cn_mode" = "blacklist" ] || [ "$blk_cn_out" = "true" ]; }; then
+        if [ $((now - cn_ts)) -gt 604800 ]; then
+            if fw_update_cn_lists >/dev/null 2>&1; then
+                need_apply=1
+            fi
         fi
     fi
 
     if [ "$need_apply" -eq 1 ]; then
         engine_apply_all >/dev/null 2>&1 || true
+        quota_kill_blocked_ports
     fi
 
-    quota_patrol_online_ips || true
     lsb_lock_release
     trap - EXIT INT TERM
 }
 
-# Entrypoint for boot-time restore (`lsb __boot`)
 quota_run_boot() {
     [ ! -f "$LSB_DB_FILE" ] && return 0
     lsb_lock_acquire 15 || return 0
-    trap 'lsb_lock_release' EXIT INT TERM
+    trap 'lsb_lock_release' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     os_detect
-    if [ "$(db_get '.meta.lxc_tcp_tune // false' 2>/dev/null || echo "false")" = "true" ]; then
+    if [ "$(db_get 'if .meta.lxc_tcp_tune == null then false else .meta.lxc_tcp_tune end' 2>/dev/null || echo "false")" = "true" ]; then
         os_apply_lxc_safe_tuning 1 || true
     fi
     fw_probe_caps 1
-    # After reboot, kernel counters start at 0 while db.json holds persisted totals
-    db_mutate '.nodes = [.nodes[] | .last_kernel_up = 0 | .last_kernel_down = 0]' >/dev/null 2>&1 || true
+
+    # Only zero kernel counter baselines if table inet lsb does NOT already exist
+    # (prevents double-counting if __boot is invoked while table is already loaded!)
+    local table_exists=0
+    if [ "$FW_BACKEND" = "nftables" ] && nft list table inet "$LSB_NFT_TABLE" >/dev/null 2>&1; then
+        table_exists=1
+    fi
+    if [ "$table_exists" -eq 0 ]; then
+        db_mutate '.nodes = [.nodes[] | .last_kernel_up = 0 | .last_kernel_down = 0]' >/dev/null 2>&1 || true
+    fi
+
     quota_process_monthly_resets || true
     quota_evaluate_states || true
     engine_render_config >/dev/null 2>&1 || true

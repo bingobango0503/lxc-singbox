@@ -1,9 +1,9 @@
 #!/bin/sh
 # lxc-singbox - core.sh
-# Global constants, UI formatting, CJK alignment, validation, and locking.
-# Strictly POSIX sh compatible (Debian dash & Alpine BusyBox ash).
+# Global constants, UI formatting, safe UTF-8 alignment, strict validators, and re-entrant locking.
+# Strictly POSIX sh compatible (Debian dash+mawk & Alpine BusyBox ash+awk).
 
-LSB_VERSION="1.3.0"
+LSB_VERSION="1.4.0"
 LSB_REPO="${LSB_REPO:-bingobango0503/lxc-singbox}"
 LSB_BRANCH="${LSB_BRANCH:-main}"
 LSB_RAW_BASE="${LSB_RAW_BASE:-https://raw.githubusercontent.com/${LSB_REPO}/${LSB_BRANCH}}"
@@ -30,7 +30,7 @@ LSB_SVC_NAME="lxc-singbox"
 LSB_SVC_USER="lsb"
 LSB_NFT_TABLE="lsb"
 
-# Colors (disabled automatically when NO_COLOR is set or stdout is not a tty)
+# Colors (high-contrast on both dark and light terminals; never uses dark/black ANSI codes)
 lsb_init_colors() {
     if [ -n "${NO_COLOR:-}" ] || [ ! -t 1 ]; then
         C_RESET=""
@@ -48,8 +48,6 @@ lsb_init_colors() {
         C_YELLOW="$(printf '\033[33m')"
         C_BLUE="$(printf '\033[34m')"
         C_CYAN="$(printf '\033[36m')"
-        # Avoid \033[90m (bright-black) which is nearly invisible on dark themes;
-        # use high-contrast cyan for secondary notes and dividers.
         C_GRAY="$(printf '\033[36m')"
         C_BOLD="$(printf '\033[1m')"
     fi
@@ -61,7 +59,6 @@ log_ok()    { printf '%s[成功]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 log_warn()  { printf '%s[警告]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
 log_err()   { printf '%s[错误]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
 
-# Ensure root privileges (skippable in unit tests via LSB_SKIP_ROOT=1)
 require_root() {
     if [ "${LSB_SKIP_ROOT:-0}" = "1" ]; then
         return 0
@@ -72,23 +69,46 @@ require_root() {
     fi
 }
 
-# Portable mkdir-based atomic lock with stale-PID recovery.
-# Avoids BusyBox flock --close FD inheritance bugs across all distros.
-LSB_LOCK_HELD=0
+# Re-entrant mkdir-based atomic lock (never uses world-writable /tmp, recovers stale dead/orphaned locks)
+LSB_LOCK_DEPTH=0
 
 lsb_lock_acquire() {
     local waited=0
     local max_wait="${1:-15}"
-    local holder_pid=""
+    local holder_pid="" lock_dir
 
-    mkdir -p "$LSB_RUN_DIR" 2>/dev/null || LSB_LOCK_DIR="/tmp/lxc-singbox.lock"
-    while ! mkdir "$LSB_LOCK_DIR" 2>/dev/null; do
-        if [ -f "${LSB_LOCK_DIR}/pid" ]; then
-            holder_pid="$(cat "${LSB_LOCK_DIR}/pid" 2>/dev/null || true)"
-            if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then
-                rm -rf "$LSB_LOCK_DIR" 2>/dev/null || true
+    if [ "${LSB_LOCK_DEPTH:-0}" -gt 0 ]; then
+        LSB_LOCK_DEPTH=$((LSB_LOCK_DEPTH + 1))
+        return 0
+    fi
+
+    if mkdir -p "$LSB_RUN_DIR" 2>/dev/null; then
+        lock_dir="$LSB_LOCK_DIR"
+    else
+        mkdir -p "$LSB_ETC_DIR" 2>/dev/null || return 1
+        lock_dir="${LSB_ETC_DIR}/.lock"
+        LSB_LOCK_DIR="$lock_dir"
+    fi
+
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+        if [ -f "${lock_dir}/pid" ]; then
+            holder_pid="$(cat "${lock_dir}/pid" 2>/dev/null || true)"
+            if is_uint "$holder_pid" && [ "$holder_pid" -gt 1 ]; then
+                if ! kill -0 "$holder_pid" 2>/dev/null; then
+                    # Only remove if PID matches what we just checked
+                    if [ "$(cat "${lock_dir}/pid" 2>/dev/null || true)" = "$holder_pid" ]; then
+                        rm -rf "$lock_dir" 2>/dev/null || true
+                        continue
+                    fi
+                fi
+            else
+                rm -rf "$lock_dir" 2>/dev/null || true
                 continue
             fi
+        elif [ "$waited" -ge 3 ]; then
+            # Lock dir without pid file after 3s indicates crash mid-acquire
+            rm -rf "$lock_dir" 2>/dev/null || true
+            continue
         fi
         waited=$((waited + 1))
         if [ "$waited" -ge "$max_wait" ]; then
@@ -97,15 +117,22 @@ lsb_lock_acquire() {
         fi
         sleep 1
     done
-    printf '%s\n' "$$" > "${LSB_LOCK_DIR}/pid" 2>/dev/null || true
-    LSB_LOCK_HELD=1
+
+    printf '%s\n' "$$" > "${lock_dir}/pid" 2>/dev/null || true
+    LSB_LOCK_DEPTH=1
     return 0
 }
 
 lsb_lock_release() {
-    if [ "${LSB_LOCK_HELD:-0}" -eq 1 ]; then
-        rm -rf "$LSB_LOCK_DIR" 2>/dev/null || true
-        LSB_LOCK_HELD=0
+    if [ "${LSB_LOCK_DEPTH:-0}" -gt 1 ]; then
+        LSB_LOCK_DEPTH=$((LSB_LOCK_DEPTH - 1))
+        return 0
+    fi
+    if [ "${LSB_LOCK_DEPTH:-0}" -eq 1 ]; then
+        if [ "$(cat "${LSB_LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then
+            rm -rf "$LSB_LOCK_DIR" 2>/dev/null || true
+        fi
+        LSB_LOCK_DEPTH=0
     fi
 }
 
@@ -125,85 +152,97 @@ atomic_write_file() {
     mv -f "$tmp" "$target"
 }
 
-# Print horizontal divider
 hr() {
-    printf '%s────────────────────────────────────────────────────────────────────%s\n' "$C_GRAY" "$C_RESET"
+    printf '%s────────────────────────────────────────────────────────────────────%s\n' "$C_CYAN" "$C_RESET"
 }
 
-# Pause prompt in interactive menu
 press_any_key() {
-    printf '\n%s按回车键继续...%s' "$C_GRAY" "$C_RESET"
+    printf '\n%s按回车键继续...%s' "$C_CYAN" "$C_RESET"
     IFS= read -r _dummy || true
 }
 
 # Safe interactive prompt with default value: prompt_input VAR "提示" "默认值"
+# Uses unique __pi_* locals to prevent POSIX dynamic-scoping collisions with caller locals.
+# Returns 1 on EOF (Ctrl+D) so callers can abort cleanly instead of accepting defaults blindly.
 prompt_input() {
-    local _var="$1"
-    local _msg="$2"
-    local _def="${3:-}"
-    local _val=""
+    local __pi_var="$1"
+    local __pi_msg="$2"
+    local __pi_def="${3:-}"
+    local __pi_val=""
 
-    if [ -n "$_def" ]; then
-        printf '%s [默认: %s]: ' "$_msg" "$_def"
+    case "$__pi_var" in
+        ''|[0-9]*|*[!A-Za-z0-9_]*)
+            log_err "内部错误：非法变量名 $__pi_var"
+            return 1
+            ;;
+    esac
+
+    if [ -n "$__pi_def" ]; then
+        printf '%s [默认: %s]: ' "$__pi_msg" "$__pi_def"
     else
-        printf '%s: ' "$_msg"
+        printf '%s: ' "$__pi_msg"
     fi
-    IFS= read -r _val || _val=""
-    if [ -z "$_val" ]; then
-        _val="$_def"
+    if ! IFS= read -r __pi_val; then
+        printf '\n'
+        return 1
     fi
-    eval "$_var=\"\$_val\""
+    if [ -z "$__pi_val" ]; then
+        __pi_val="$__pi_def"
+    fi
+    eval "${__pi_var}=\"\$__pi_val\""
+    return 0
 }
 
-# Yes/No prompt: confirm_yn "提示" "n" -> returns 0 for yes, 1 for no
+# Yes/No prompt: confirm_yn "提示" "n" -> returns 0 for yes, 1 for no (EOF defaults to no)
 confirm_yn() {
-    local _msg="$1"
-    local _def="${2:-n}"
-    local _ans=""
-    if [ "$_def" = "y" ] || [ "$_def" = "Y" ]; then
-        printf '%s [Y/n]: ' "$_msg"
+    local __cy_msg="$1"
+    local __cy_def="${2:-n}"
+    local __cy_ans=""
+    if [ "$__cy_def" = "y" ] || [ "$__cy_def" = "Y" ]; then
+        printf '%s [Y/n]: ' "$__cy_msg"
     else
-        printf '%s [y/N]: ' "$_msg"
+        printf '%s [y/N]: ' "$__cy_msg"
     fi
-    IFS= read -r _ans || _ans=""
-    [ -z "$_ans" ] && _ans="$_def"
-    case "$_ans" in
+    if ! IFS= read -r __cy_ans; then
+        printf '\n'
+        return 1
+    fi
+    [ -z "$__cy_ans" ] && __cy_ans="$__cy_def"
+    case "$__cy_ans" in
         y|Y|yes|YES) return 0 ;;
         *) return 1 ;;
     esac
 }
 
-# Display-width-aware padding (handles CJK 2-column characters in UTF-8)
+# UTF-8 display-width-aware padding (passes input via ENVIRON to prevent awk -v backslash/ANSI unescaping;
+# decodes 1/2/3/4-byte UTF-8 sequences properly without splitting multi-byte chars; no %*s for mawk/BusyBox 1.37).
 pad_right() {
     local text="$1"
     local width="$2"
-    awk -v s="$text" -v w="$width" 'BEGIN {
-        # Estimate UTF-8 display width: ASCII=1, multibyte CJK>=3 bytes=2
+    LSB_PAD_STR="$text" LC_ALL=C awk -v w="$width" 'BEGIN {
+        for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+        s = ENVIRON["LSB_PAD_STR"]
+        # Strip ANSI CSI escape sequences and control bytes (no \000 in regex: BusyBox awk C-string terminates on \000)
+        gsub(/\033\[[0-9;?]*[A-Za-z]/, "", s)
+        gsub(/[\001-\037\177]/, " ", s)
         n = length(s)
         disp = 0
         i = 1
         out = ""
         while (i <= n) {
-            c = substr(s, i, 1)
-            # Detect UTF-8 multi-byte lead byte by checking outside printable ASCII
-            if (c ~ /[ -~]/) {
-                step = 1
-                cw = 1
+            b = ord[substr(s, i, 1)]
+            if (b < 128) {
+                step = 1; cw = 1
+            } else if (b >= 240 && i + 3 <= n) {
+                step = 4; cw = 2
+            } else if (b >= 224 && i + 2 <= n) {
+                step = 3; cw = 2
+            } else if (b >= 192 && i + 1 <= n) {
+                step = 2; cw = 1
             } else {
-                # In BusyBox/mawk where length() counts bytes, check UTF-8 sequence
-                b1 = substr(s, i, 1)
-                # Count continuation bytes (in non-ASCII range)
-                if (i + 2 <= n && substr(s, i+1, 1) !~ /[ -~]/ && substr(s, i+2, 1) !~ /[ -~]/) {
-                    step = 3
-                    cw = 2
-                } else {
-                    step = 1
-                    cw = 1
-                }
+                step = 1; cw = 1
             }
-            if (disp + cw > w) {
-                break
-            }
+            if (disp + cw > w) break
             out = out substr(s, i, step)
             disp += cw
             i += step
@@ -218,31 +257,35 @@ pad_right() {
 # Human-readable byte formatter (IEC binary GiB/MiB/KiB)
 format_bytes() {
     local bytes="${1:-0}"
-    awk -v b="$bytes" 'BEGIN {
+    LC_ALL=C awk -v b="$bytes" 'BEGIN {
         if (b < 0 || b == "") b = 0
         if (b >= 1099511627776)      printf "%.2f TB", b / 1099511627776
         else if (b >= 1073741824)    printf "%.2f GB", b / 1073741824
         else if (b >= 1048576)       printf "%.2f MB", b / 1048576
         else if (b >= 1024)          printf "%.1f KB", b / 1024
-        else                         printf "%d B", b
+        else                         printf "%.0f B", b
     }'
 }
 
-# Parse GB string (e.g. "100", "0.5", "0") to integer bytes
+# Parse GB string (e.g. "100", "0.5", "0") to integer bytes (64-bit float safe via awk)
 gb_to_bytes() {
     local gb="${1:-0}"
-    awk -v g="$gb" 'BEGIN {
+    LC_ALL=C awk -v g="$gb" 'BEGIN {
         if (g <= 0 || g == "") { print 0; exit }
         printf "%.0f\n", g * 1073741824
     }'
 }
 
-# ASCII progress bar: progress_bar used total width
+# Safe large-number comparison for 32-bit shells & multi-TB byte values: num_gt A B
+num_gt() { LC_ALL=C awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit ((a + 0) > (b + 0) ? 0 : 1) }'; }
+num_le() { LC_ALL=C awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { exit ((a + 0) <= (b + 0) ? 0 : 1) }'; }
+num_sub() { LC_ALL=C awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { v = (a + 0) - (b + 0); if (v < 0) v = 0; printf "%.0f\n", v }'; }
+
 progress_bar() {
     local used="${1:-0}"
     local total="${2:-0}"
     local width="${3:-14}"
-    awk -v u="$used" -v t="$total" -v w="$width" 'BEGIN {
+    LC_ALL=C awk -v u="$used" -v t="$total" -v w="$width" 'BEGIN {
         if (t <= 0) {
             printf "[不限]"
             exit
@@ -256,11 +299,10 @@ progress_bar() {
     }'
 }
 
-# Pure POSIX semver compare: version_ge "1.14.7" "1.12.0" -> 0 if >= else 1
 version_ge() {
     local v1="${1#v}"
     local v2="${2#v}"
-    awk -v a="$v1" -v b="$v2" 'BEGIN {
+    LC_ALL=C awk -v a="$v1" -v b="$v2" 'BEGIN {
         gsub(/-.*/, "", a); gsub(/-.*/, "", b)
         na = split(a, aa, "."); nb = split(b, bb, ".")
         m = (na > nb ? na : nb)
@@ -274,10 +316,11 @@ version_ge() {
     }'
 }
 
-# URL-encode string (RFC 3986, pure awk, works identically on Debian & Alpine)
+# RFC 3986 URL-encode (uses ENVIRON + LC_ALL=C so backslashes, spaces, and UTF-8 work identically on mawk/gawk/BusyBox)
 url_encode() {
-    awk -v str="$1" 'BEGIN {
+    LSB_URL_STR="$1" LC_ALL=C awk 'BEGIN {
         for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+        str = ENVIRON["LSB_URL_STR"]
         out = ""
         n = length(str)
         for (i = 1; i <= n; i++) {
@@ -289,12 +332,32 @@ url_encode() {
     }'
 }
 
-# Base64 encode without line wraps (BusyBox + GNU compatible)
 b64_encode() {
     printf '%s' "$1" | base64 | tr -d '\r\n'
 }
 
-# Validation helpers
+# Normalize unsigned integer (strips leading zeros to prevent octal parsing in printf / arithmetic / JSON)
+norm_uint() {
+    local s="${1:-}"
+    case "$s" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$s" | sed 's/^0*\([0-9]\)/\1/'
+}
+
+# Normalize non-negative float for valid JSON (e.g. "01.5" -> "1.5", "00" -> "0")
+norm_float() {
+    local s="${1:-}"
+    LC_ALL=C awk -v v="$s" 'BEGIN {
+        if (v !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+        while (length(v) > 1 && substr(v, 1, 1) == "0" && substr(v, 2, 1) != ".") {
+            v = substr(v, 2)
+        }
+        print v
+        exit 0
+    }'
+}
+
 is_uint() {
     case "${1:-}" in
         ''|*[!0-9]*) return 1 ;;
@@ -303,26 +366,36 @@ is_uint() {
 }
 
 is_positive_float() {
-    awk -v v="${1:-}" 'BEGIN {
+    LC_ALL=C awk -v v="${1:-}" 'BEGIN {
         if (v ~ /^[0-9]+(\.[0-9]+)?$/ && (v + 0) > 0) exit 0
         exit 1
     }'
 }
 
 is_nonneg_float() {
-    awk -v v="${1:-}" 'BEGIN {
+    LC_ALL=C awk -v v="${1:-}" 'BEGIN {
         if (v ~ /^[0-9]+(\.[0-9]+)?$/ && (v + 0) >= 0) exit 0
         exit 1
     }'
 }
 
 is_valid_port() {
-    is_uint "${1:-}" || return 1
-    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+    local p
+    p="$(norm_uint "${1:-}")" || return 1
+    [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+
+is_valid_hostname() {
+    local h="${1:-}"
+    [ -n "$h" ] || return 1
+    [ "${#h}" -le 253 ] || return 1
+    LC_ALL=C awk -v s="$h" 'BEGIN {
+        if (s ~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$/) exit 0
+        exit 1
+    }'
 }
 
 is_valid_date() {
-    # YYYY-MM-DD strict check
     local d="${1:-}"
     case "$d" in
         [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;;
@@ -332,7 +405,7 @@ is_valid_date() {
     y="$(printf '%s' "$d" | cut -d- -f1)"
     m="$(printf '%s' "$d" | cut -d- -f2)"
     day="$(printf '%s' "$d" | cut -d- -f3)"
-    awk -v y="$y" -v m="$m" -v d="$day" 'BEGIN {
+    LC_ALL=C awk -v y="$y" -v m="$m" -v d="$day" 'BEGIN {
         y += 0; m += 0; d += 0
         if (y < 2020 || y > 2099 || m < 1 || m > 12 || d < 1) exit 1
         md[1]=31; md[2]=28; md[3]=31; md[4]=30; md[5]=31; md[6]=30
@@ -343,17 +416,16 @@ is_valid_date() {
     }'
 }
 
-# Portable date +N days -> YYYY-MM-DD (works on BusyBox ash AND GNU coreutils)
+# Portable date +N days -> YYYY-MM-DD in LOCAL time (consistent with today_ymd!)
 date_add_days() {
-    local days="${1:-30}"
+    local days
+    days="$(norm_uint "${1:-30}")" || return 1
     local now_ts target_ts
     now_ts="$(date +%s)"
     target_ts=$((now_ts + days * 86400))
-    # GNU date -d @ts vs BusyBox date -D %s -d ts
-    date -u -d "@${target_ts}" '+%Y-%m-%d' 2>/dev/null \
-        || date -u -D '%s' -d "$target_ts" '+%Y-%m-%d' 2>/dev/null \
-        || awk -v t="$target_ts" 'BEGIN {
-            # Pure POSIX fallback: civil date from unix epoch (Howard Hinnant algorithm)
+    date -d "@${target_ts}" '+%Y-%m-%d' 2>/dev/null \
+        || date -D '%s' -d "$target_ts" '+%Y-%m-%d' 2>/dev/null \
+        || LC_ALL=C awk -v t="$target_ts" 'BEGIN {
             z = int(t / 86400) + 719468
             era = int((z >= 0 ? z : z - 146096) / 146097)
             doe = z - era * 146097
@@ -368,29 +440,18 @@ date_add_days() {
         }'
 }
 
-today_ymd() {
-    date '+%Y-%m-%d'
-}
+today_ymd() { date '+%Y-%m-%d'; }
+today_ym()  { date '+%Y-%m'; }
+today_dom() { date '+%d' | sed 's/^0*//'; }
 
-today_ym() {
-    date '+%Y-%m'
-}
-
-today_dom() {
-    date '+%d' | sed 's/^0//'
-}
-
-# Compare YYYY-MM-DD: returns 0 if $1 < $2 (expired when expire_date < today)
 date_is_expired() {
     local exp="${1:-}"
     local now
     [ -z "$exp" ] && return 1
     now="$(today_ymd)"
-    # Lexicographical comparison works for ISO YYYY-MM-DD
-    awk -v e="$exp" -v n="$now" 'BEGIN { exit (e < n ? 0 : 1) }'
+    LC_ALL=C awk -v e="$exp" -v n="$now" 'BEGIN { exit (e < n ? 0 : 1) }'
 }
 
-# Portable random integer in [min, max] using /dev/urandom (avoids $RANDOM 32767 cap)
 rand_int() {
     local min="$1"
     local max="$2"
@@ -400,22 +461,19 @@ rand_int() {
     if [ -z "$raw" ]; then
         raw="$(date +%s)$$"
     fi
-    echo $(( (raw % span) + min ))
+    LC_ALL=C awk -v r="$raw" -v s="$span" -v m="$min" 'BEGIN { printf "%.0f\n", (r % s) + m }'
 }
 
-# Portable random hex string of N bytes (2*N hex chars)
 rand_hex() {
     local bytes="${1:-8}"
     od -An -tx1 -N "$bytes" /dev/urandom 2>/dev/null | tr -d ' \n'
 }
 
-# Portable random alphanumeric password of length N
 rand_alnum() {
     local len="${1:-20}"
     LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c "$len"
 }
 
-# Portable UUID v4 generator (uses sing-box if installed, else /proc/sys/kernel/random/uuid, else /dev/urandom)
 gen_uuid() {
     if [ -x "$LSB_SINGBOX_BIN" ]; then
         "$LSB_SINGBOX_BIN" generate uuid 2>/dev/null && return 0
@@ -434,34 +492,51 @@ gen_uuid() {
         "$(printf '%s' "$h" | cut -c21-32)"
 }
 
-# Check if IP is valid IPv4 or IPv4 CIDR
+# Strict IPv4 / IPv4 CIDR validation
 is_valid_ipv4_or_cidr() {
-    awk -v s="${1:-}" 'BEGIN {
+    LC_ALL=C awk -v s="${1:-}" 'BEGIN {
         n = split(s, p, "/")
         if (n > 2) exit 1
         if (n == 2 && (p[2] !~ /^[0-9]+$/ || p[2]+0 < 0 || p[2]+0 > 32)) exit 1
         m = split(p[1], o, ".")
         if (m != 4) exit 1
         for (i = 1; i <= 4; i++) {
-            if (o[i] !~ /^[0-9]+$/ || o[i]+0 < 0 || o[i]+0 > 255) exit 1
+            if (o[i] !~ /^[0-9]+$/ || length(o[i]) > 3 || o[i]+0 < 0 || o[i]+0 > 255) exit 1
         }
         exit 0
     }'
 }
 
+# Strict IPv6 / IPv6 CIDR validation (checks 1-4 hex digits per group, <=8 groups, <=1 "::", prefix 0..128)
 is_valid_ipv6_or_cidr() {
-    case "${1:-}" in
-        *:*)
-            awk -v s="$1" 'BEGIN {
-                n = split(s, p, "/")
-                if (n > 2) exit 1
-                if (n == 2 && (p[2] !~ /^[0-9]+$/ || p[2]+0 < 0 || p[2]+0 > 128)) exit 1
-                if (p[1] !~ /^[0-9A-Fa-f:]+$/) exit 1
-                exit 0
-            }'
-            ;;
-        *) return 1 ;;
-    esac
+    LC_ALL=C awk -v s="${1:-}" 'BEGIN {
+        n = split(s, p, "/")
+        if (n > 2) exit 1
+        if (n == 2 && (p[2] !~ /^[0-9]+$/ || p[2]+0 < 0 || p[2]+0 > 128)) exit 1
+        addr = p[1]
+        if (addr == "" || index(addr, ":") == 0) exit 1
+        if (addr ~ /:::/ || addr ~ /^:[^:]/ || addr ~ /[^:]:$/) exit 1
+        # At most one "::"
+        tmp = addr
+        cc = gsub(/::/, "::", tmp)
+        if (cc > 1) exit 1
+        # Split groups around "::"
+        if (cc == 1) {
+            split(addr, halves, "::")
+            left = halves[1]; right = halves[2]
+            nl = (left == "" ? 0 : split(left, lg, ":"))
+            nr = (right == "" ? 0 : split(right, rg, ":"))
+            if (nl + nr > 7) exit 1
+            for (i = 1; i <= nl; i++) if (length(lg[i]) < 1 || length(lg[i]) > 4 || lg[i] !~ /^[0-9A-Fa-f]+$/) exit 1
+            for (i = 1; i <= nr; i++) if (length(rg[i]) < 1 || length(rg[i]) > 4 || rg[i] !~ /^[0-9A-Fa-f]+$/) exit 1
+            exit 0
+        } else {
+            ng = split(addr, g, ":")
+            if (ng != 8) exit 1
+            for (i = 1; i <= ng; i++) if (length(g[i]) < 1 || length(g[i]) > 4 || g[i] !~ /^[0-9A-Fa-f]+$/) exit 1
+            exit 0
+        }
+    }'
 }
 
 is_valid_ip_or_cidr() {

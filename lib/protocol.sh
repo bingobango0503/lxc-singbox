@@ -1,7 +1,7 @@
 #!/bin/sh
 # lxc-singbox - protocol.sh
-# 7 mainstream protocols with concise descriptions, credential generation,
-# clean standard share URI export (never exposes local_note), and on-demand QR code.
+# 7 mainstream protocols with descriptions, CN-accessible Reality SNI Top-10 probe,
+# credential generation, RFC/SIP022-compliant share URIs (zero local_note leaks), and on-demand QR.
 
 proto_print_choices() {
     printf '\n%s请选择节点协议：%s\n' "$C_BOLD" "$C_RESET"
@@ -54,19 +54,15 @@ proto_default_prefix() {
     esac
 }
 
-# Curated CN-accessible TLS 1.3 + HTTP/2 Reality SNI candidates (avoids GFW-blocked domains)
 LSB_REALITY_SNI_POOL="www.microsoft.com swdist.apple.com itunes.apple.com www.apple.com www.icloud.com www.bing.com www.intel.com www.amd.com www.nvidia.com www.cisco.com www.oracle.com aws.amazon.com www.samsung.com www.dell.com www.adobe.com www.sony.com"
 LSB_PICKED_SNI="www.microsoft.com"
 
-# Probe Reality SNI candidates (TLS 1.3 + H2 + valid cert) and output Top 10 sorted by latency (ms)
-# Output lines: "<ms>\t<domain>"
 proto_probe_reality_snis() {
     local ram_mb res_tmp dom
     ram_mb="$(os_detect_ram_mb 2>/dev/null || echo 128)"
     res_tmp="$(mktemp)" || return 1
 
     if ! command -v curl >/dev/null 2>&1 || ! (curl --help tls 2>/dev/null || curl --help 2>/dev/null) | grep -q -- '--tlsv1.3'; then
-        # Fallback if curl or --tlsv1.3 unavailable
         local n=0
         for dom in $LSB_REALITY_SNI_POOL; do
             n=$((n + 1))
@@ -83,9 +79,9 @@ proto_probe_reality_snis() {
     for dom in $LSB_REALITY_SNI_POOL; do
         if [ "$max_batch" -gt 1 ]; then
             (
-                out="$(curl -sS -o /dev/null --tlsv1.3 --http2 -I --connect-timeout 2 --max-time 3 \
+                out="$(LC_ALL=C curl -sS -o /dev/null --tlsv1.3 --http2 -I --connect-timeout 2 --max-time 3 \
                     -w '%{http_code} %{ssl_verify_result} %{time_appconnect}' "https://${dom}" 2>/dev/null || true)"
-                printf '%s %s\n' "$dom" "$out" | awk '
+                printf '%s %s\n' "$dom" "$out" | LC_ALL=C awk '
                     NF>=4 && ($2+0)>=200 && ($2+0)<500 && ($3+0)==0 && ($4+0)>0 {
                         printf "%d\t%s\n", ($4 * 1000) + 0.5, $1
                     }
@@ -98,9 +94,9 @@ proto_probe_reality_snis() {
             fi
         else
             local out
-            out="$(curl -sS -o /dev/null --tlsv1.3 --http2 -I --connect-timeout 2 --max-time 3 \
+            out="$(LC_ALL=C curl -sS -o /dev/null --tlsv1.3 --http2 -I --connect-timeout 2 --max-time 3 \
                 -w '%{http_code} %{ssl_verify_result} %{time_appconnect}' "https://${dom}" 2>/dev/null || true)"
-            printf '%s %s\n' "$dom" "$out" | awk '
+            printf '%s %s\n' "$dom" "$out" | LC_ALL=C awk '
                 NF>=4 && ($2+0)>=200 && ($2+0)<500 && ($3+0)==0 && ($4+0)>0 {
                     printf "%d\t%s\n", ($4 * 1000) + 0.5, $1
                 }
@@ -122,7 +118,6 @@ proto_probe_reality_snis() {
     rm -f "$res_tmp"
 }
 
-# Interactive Reality SNI picker with Top-10 CN-accessible auto-detection
 proto_pick_reality_sni() {
     local cur_sni="${1:-www.microsoft.com}"
     LSB_PICKED_SNI="$cur_sni"
@@ -133,7 +128,7 @@ proto_pick_reality_sni() {
     printf '  %s3)%s 手动输入自定义域名\n' "$C_GREEN" "$C_RESET"
 
     local mode=""
-    prompt_input mode "请选择 [1-3]" "1"
+    prompt_input mode "请选择 [1-3]" "1" || return 1
     case "$mode" in
         2)
             LSB_PICKED_SNI="$cur_sni"
@@ -141,8 +136,13 @@ proto_pick_reality_sni() {
             ;;
         3)
             local custom=""
-            prompt_input custom "请输入自定义伪装域名（需支持 TLS 1.3 且中国大陆可访问）" "$cur_sni"
-            [ -n "$custom" ] && LSB_PICKED_SNI="$custom"
+            prompt_input custom "请输入自定义伪装域名（纯域名如 www.apple.com，不含 https://）" "$cur_sni" || return 1
+            if is_valid_hostname "$custom"; then
+                LSB_PICKED_SNI="$custom"
+            else
+                log_warn "域名格式无效，保留默认域名 ${cur_sni}。"
+                LSB_PICKED_SNI="$cur_sni"
+            fi
             return 0
             ;;
         *)
@@ -164,16 +164,23 @@ EOF
             printf '  %s M)%s 手动输入自定义域名\n' "$C_YELLOW" "$C_RESET"
 
             local pick=""
-            prompt_input pick "请选择编号 [1-${idx}] 或输入 M 手动输入" "1"
+            prompt_input pick "请选择编号 [1-${idx}] 或输入 M 手动输入" "1" || return 1
             case "$pick" in
                 m|M)
                     local custom=""
-                    prompt_input custom "请输入自定义伪装域名" "$cur_sni"
-                    [ -n "$custom" ] && LSB_PICKED_SNI="$custom"
+                    prompt_input custom "请输入自定义伪装域名（纯域名）" "$cur_sni" || return 1
+                    if is_valid_hostname "$custom"; then
+                        LSB_PICKED_SNI="$custom"
+                    else
+                        log_warn "域名格式无效，回退为 ${cur_sni}。"
+                        LSB_PICKED_SNI="$cur_sni"
+                    fi
                     ;;
                 *)
-                    if is_uint "$pick" && [ "$pick" -ge 1 ] && [ "$pick" -le "$idx" ]; then
-                        LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | sed -n "${pick}p" | awk -F'\t' '{print $2}')"
+                    local pnum
+                    pnum="$(norm_uint "$pick" 2>/dev/null || echo 0)"
+                    if [ "$pnum" -ge 1 ] && [ "$pnum" -le "$idx" ]; then
+                        LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | sed -n "${pnum}p" | awk -F'\t' '{print $2}')"
                     else
                         LSB_PICKED_SNI="$(printf '%s\n' "$list_txt" | head -n 1 | awk -F'\t' '{print $2}')"
                     fi
@@ -186,7 +193,6 @@ EOF
     esac
 }
 
-# Generate a base64 random key of N bytes (uses sing-box if available, else /dev/urandom)
 proto_gen_b64_key() {
     local nbytes="${1:-16}"
     if [ -x "$LSB_SINGBOX_BIN" ]; then
@@ -196,8 +202,6 @@ proto_gen_b64_key() {
     printf '\n'
 }
 
-# Generate protocol-specific params JSON
-# Args: protocol [sni_or_method]
 proto_gen_params_json() {
     local proto="$1"
     local opt="${2:-}"
@@ -205,7 +209,7 @@ proto_gen_params_json() {
     case "$proto" in
         vless-reality)
             local sni="${opt:-www.microsoft.com}"
-            local uuid kp priv pub sid
+            local uuid="" kp="" priv="" pub="" sid=""
             uuid="$(gen_uuid)"
             sid="$(rand_hex 4)"
             if [ -x "$LSB_SINGBOX_BIN" ]; then
@@ -227,7 +231,7 @@ proto_gen_params_json() {
             ;;
         ss-2022)
             local method="${opt:-2022-blake3-aes-256-gcm}"
-            local pass
+            local pass=""
             case "$method" in
                 2022-blake3-aes-128-gcm)
                     pass="$(proto_gen_b64_key 16)"
@@ -279,7 +283,6 @@ proto_gen_params_json() {
     esac
 }
 
-# Format host for URI (wraps bare IPv6 in brackets)
 proto_format_uri_host() {
     local h="$1"
     case "$h" in
@@ -289,7 +292,7 @@ proto_format_uri_host() {
     esac
 }
 
-# Build standard client share link for a node ID (strictly uses public_name, NEVER local_note)
+# Build standard client share link (strictly uses public_name, NEVER leaks local_note)
 proto_build_uri() {
     local nid="$1"
     local host_override="${2:-}"
@@ -312,15 +315,16 @@ proto_build_uri() {
 
     case "$proto" in
         vless-reality)
-            local uuid pbk sid sni flow fp
+            local uuid pbk sid sni enc_sni flow fp
             uuid="$(printf '%s' "$node_json" | jq -r '.params.uuid')"
             pbk="$(printf '%s' "$node_json" | jq -r '.params.public_key')"
             sid="$(printf '%s' "$node_json" | jq -r '.params.short_id // ""')"
             sni="$(printf '%s' "$node_json" | jq -r '.params.sni')"
+            enc_sni="$(url_encode "$sni")"
             flow="$(printf '%s' "$node_json" | jq -r '.params.flow // "xtls-rprx-vision"')"
             fp="$(printf '%s' "$node_json" | jq -r '.params.fp // "chrome"')"
             printf 'vless://%s@%s:%s?encryption=none&flow=%s&security=reality&sni=%s&fp=%s&pbk=%s&sid=%s&type=tcp#%s\n' \
-                "$uuid" "$hfmt" "$pub_port" "$flow" "$sni" "$fp" "$pbk" "$sid" "$enc_name"
+                "$uuid" "$hfmt" "$pub_port" "$flow" "$enc_sni" "$fp" "$pbk" "$sid" "$enc_name"
             ;;
         ss-2022)
             local method pass userinfo
@@ -328,49 +332,52 @@ proto_build_uri() {
             pass="$(printf '%s' "$node_json" | jq -r '.params.password')"
             case "$method" in
                 2022-*)
-                    # SIP022 standard URL-encoded userinfo for 2022-* ciphers
-                    userinfo="$(url_encode "${method}:${pass}")"
+                    # SIP022 spec: literal ':' separator between method and percent-encoded key!
+                    userinfo="${method}:$(url_encode "$pass")"
                     ;;
                 *)
-                    # Classic AEAD SIP002 standard base64url (no padding)
                     userinfo="$(b64_encode "${method}:${pass}" | tr '+/' '-_' | tr -d '=')"
                     ;;
             esac
             printf 'ss://%s@%s:%s#%s\n' "$userinfo" "$hfmt" "$pub_port" "$enc_name"
             ;;
         hysteria2)
-            local pass sni enc_pass
+            local pass sni enc_pass enc_sni
             pass="$(printf '%s' "$node_json" | jq -r '.params.password')"
             sni="$(printf '%s' "$node_json" | jq -r '.params.sni // "www.bing.com"')"
             enc_pass="$(url_encode "$pass")"
+            enc_sni="$(url_encode "$sni")"
             printf 'hysteria2://%s@%s:%s/?insecure=1&sni=%s#%s\n' \
-                "$enc_pass" "$hfmt" "$pub_port" "$sni" "$enc_name"
+                "$enc_pass" "$hfmt" "$pub_port" "$enc_sni" "$enc_name"
             ;;
         tuic)
-            local uuid pass sni cong enc_pass
+            local uuid pass sni cong enc_pass enc_sni
             uuid="$(printf '%s' "$node_json" | jq -r '.params.uuid')"
             pass="$(printf '%s' "$node_json" | jq -r '.params.password')"
             sni="$(printf '%s' "$node_json" | jq -r '.params.sni // "www.bing.com"')"
             cong="$(printf '%s' "$node_json" | jq -r '.params.congestion // "bbr"')"
             enc_pass="$(url_encode "$pass")"
+            enc_sni="$(url_encode "$sni")"
             printf 'tuic://%s:%s@%s:%s/?congestion_control=%s&alpn=h3&allow_insecure=1&sni=%s#%s\n' \
-                "$uuid" "$enc_pass" "$hfmt" "$pub_port" "$cong" "$sni" "$enc_name"
+                "$uuid" "$enc_pass" "$hfmt" "$pub_port" "$cong" "$enc_sni" "$enc_name"
             ;;
         anytls)
-            local pass sni enc_pass
+            local pass sni enc_pass enc_sni
             pass="$(printf '%s' "$node_json" | jq -r '.params.password')"
             sni="$(printf '%s' "$node_json" | jq -r '.params.sni // "www.bing.com"')"
             enc_pass="$(url_encode "$pass")"
+            enc_sni="$(url_encode "$sni")"
             printf 'anytls://%s@%s:%s/?insecure=1&sni=%s#%s\n' \
-                "$enc_pass" "$hfmt" "$pub_port" "$sni" "$enc_name"
+                "$enc_pass" "$hfmt" "$pub_port" "$enc_sni" "$enc_name"
             ;;
         trojan)
-            local pass sni enc_pass
+            local pass sni enc_pass enc_sni
             pass="$(printf '%s' "$node_json" | jq -r '.params.password')"
             sni="$(printf '%s' "$node_json" | jq -r '.params.sni // "www.bing.com"')"
             enc_pass="$(url_encode "$pass")"
+            enc_sni="$(url_encode "$sni")"
             printf 'trojan://%s@%s:%s?security=tls&sni=%s&allowInsecure=1&type=tcp#%s\n' \
-                "$enc_pass" "$hfmt" "$pub_port" "$sni" "$enc_name"
+                "$enc_pass" "$hfmt" "$pub_port" "$enc_sni" "$enc_name"
             ;;
         socks5)
             local uname pass b64_auth
@@ -385,7 +392,6 @@ proto_build_uri() {
     esac
 }
 
-# On-demand QR code generator (never auto-invoked; installs qrencode only if user approves)
 proto_render_qr() {
     local uri="$1"
     if ! command -v qrencode >/dev/null 2>&1; then

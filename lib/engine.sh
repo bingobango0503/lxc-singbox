@@ -1,8 +1,8 @@
 #!/bin/sh
 # lxc-singbox - engine.sh
-# sing-box lifecycle management: install, version check, atomic upgrade with rollback,
-# self-signed TLS cert, 1.12-1.14+ JSON config generation, systemd + OpenRC services,
-# GOMEMLIMIT/GOGC tuning, status dashboard, and clean kernel uninstall.
+# sing-box lifecycle: musl/glibc install, SHA-256 check, atomic upgrade with rollback,
+# self-signed TLS cert, 1.12-1.14+ config with domain-resolving SSRF guard,
+# hardened systemd & OpenRC services, GOMEMLIMIT/GOGC tuning, status, and clean uninstall.
 
 engine_current_version() {
     if [ ! -x "$LSB_SINGBOX_BIN" ]; then
@@ -56,19 +56,25 @@ engine_ensure_self_cert() {
     return 0
 }
 
+# Hardened directory & file ownership:
+# LSB_LOG_DIR stays owned by root:lsb (0750) so unprivileged `lsb` CANNOT plant symlinks in it;
+# sing-box.log itself is pre-created as regular file owned by lsb:lsb (0640).
 engine_fix_permissions() {
     mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR"
     if id "$LSB_SVC_USER" >/dev/null 2>&1; then
-        chown root:"$LSB_SVC_USER" "$LSB_ETC_DIR" "$LSB_CERT_DIR" 2>/dev/null || true
-        chmod 750 "$LSB_ETC_DIR" "$LSB_CERT_DIR" 2>/dev/null || true
+        chown root:"$LSB_SVC_USER" "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" 2>/dev/null || true
+        chmod 750 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" 2>/dev/null || true
         [ -f "$LSB_CFG_FILE" ] && chown root:"$LSB_SVC_USER" "$LSB_CFG_FILE" 2>/dev/null && chmod 640 "$LSB_CFG_FILE" 2>/dev/null || true
         [ -f "${LSB_CERT_DIR}/self.key" ] && chown root:"$LSB_SVC_USER" "${LSB_CERT_DIR}/self.key" 2>/dev/null && chmod 640 "${LSB_CERT_DIR}/self.key" 2>/dev/null || true
         [ -f "${LSB_CERT_DIR}/self.cer" ] && chmod 644 "${LSB_CERT_DIR}/self.cer" 2>/dev/null || true
-        chown -R "${LSB_SVC_USER}:${LSB_SVC_USER}" "$LSB_LOG_DIR" 2>/dev/null || true
+        if [ ! -L "$LSB_SINGBOX_LOG" ]; then
+            [ -e "$LSB_SINGBOX_LOG" ] || : > "$LSB_SINGBOX_LOG"
+            chown "${LSB_SVC_USER}:${LSB_SVC_USER}" "$LSB_SINGBOX_LOG" 2>/dev/null || true
+            chmod 640 "$LSB_SINGBOX_LOG" 2>/dev/null || true
+        fi
     fi
 }
 
-# Download and atomically install/upgrade sing-box binary (prefers -musl on Alpine)
 engine_install_binary() {
     local target_ver="${1:-}"
     local rel_json tag ver asset_url asset_name asset_digest
@@ -95,7 +101,6 @@ engine_install_binary() {
     [ -z "$tag" ] && { log_err "解析版本号失败。"; return 1; }
     ver="${tag#v}"
 
-    # Select optimal release tarball (Alpine prefers -musl; Debian prefers static generic or -glibc)
     if [ "$LSB_IS_MUSL" -eq 1 ]; then
         asset_name="sing-box-${ver}-linux-${LSB_ARCH}-musl.tar.gz"
     else
@@ -105,7 +110,6 @@ engine_install_binary() {
     asset_url="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .browser_download_url' | head -n 1)"
     asset_digest="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .digest // empty' | head -n 1)"
 
-    # Fallback to generic linux-${arch}.tar.gz if musl asset missing
     if [ -z "$asset_url" ]; then
         asset_name="sing-box-${ver}-linux-${LSB_ARCH}.tar.gz"
         asset_url="$(printf '%s' "$rel_json" | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .browser_download_url' | head -n 1)"
@@ -127,7 +131,6 @@ engine_install_binary() {
         return 1
     fi
 
-    # Verify SHA-256 when GitHub release provides digest
     if [ -n "$asset_digest" ] && command -v sha256sum >/dev/null 2>&1; then
         local expected_sha actual_sha
         expected_sha="${asset_digest#sha256:}"
@@ -167,24 +170,20 @@ engine_install_binary() {
     [ -f "$LSB_SINGBOX_BIN" ] && cp -p "$LSB_SINGBOX_BIN" "$backup_bin"
     mv -f "$new_bin" "$LSB_SINGBOX_BIN"
     log_ok "sing-box ${tag} 安装完成。"
-
-    # Keep backup until service restart succeeds (caller removes backup or rolls back)
     return 0
 }
 
-# Render sing-box config.json from db.json and validate via `sing-box check`
+# Render sing-box 1.12-1.14+ config.json from db.json and validate via `sing-box check`
 engine_render_config() {
-    local listen_addr cert_path key_path tmp_cfg sb_ver
+    local listen_addr cert_path key_path tmp_cfg
     listen_addr="$(os_listen_addr)"
     cert_path="${LSB_CERT_DIR}/self.cer"
     key_path="${LSB_CERT_DIR}/self.key"
 
-    # Ensure self-signed cert exists if any TLS-based protocol is active
     if jq -e '.nodes[]? | select(.protocol == "hysteria2" or .protocol == "tuic" or .protocol == "anytls" or .protocol == "trojan")' "$LSB_DB_FILE" >/dev/null 2>&1; then
         engine_ensure_self_cert || return 1
     fi
 
-    sb_ver="$(engine_current_version 2>/dev/null || echo "1.14.0")"
     mkdir -p "$LSB_ETC_DIR"
     tmp_cfg="$(mktemp "${LSB_ETC_DIR}/.cfg.XXXXXX")" || return 1
 
@@ -196,7 +195,7 @@ engine_render_config() {
         '
         (.meta.log_level // "error") as $lvl |
         (.meta.outbound_strategy // "auto") as $ost |
-        (.security.block_private_ssrf // true) as $blk_priv |
+        (if .security.block_private_ssrf == null then true else .security.block_private_ssrf end) as $blk_priv |
 
         def active_nodes:
             [.nodes[]? | select(.enabled == true and (.status // "active") == "active")];
@@ -235,7 +234,7 @@ engine_render_config() {
                     tag: .id,
                     listen: $listen,
                     listen_port: .listen_port,
-                    method: (.params.method // "2022-blake3-aes-128-gcm"),
+                    method: (.params.method // "2022-blake3-aes-256-gcm"),
                     password: .params.password
                 }
             elif .protocol == "hysteria2" then
@@ -336,6 +335,12 @@ engine_render_config() {
                 }
             else empty end;
 
+        def resolve_rule:
+            ({ action: "resolve", server: "dns-local" } +
+             (if $ost == "ipv4_only" or $ost == "ipv6_only" or $ost == "prefer_ipv4" or $ost == "prefer_ipv6" then
+                 { strategy: $ost }
+              else {} end));
+
         {
             log: (if $lvl == "disabled" then
                 { disabled: true, level: "error" }
@@ -359,12 +364,11 @@ engine_render_config() {
             route: {
                 default_domain_resolver: "dns-local",
                 final: "direct",
-                rules: (if $blk_priv then [ { ip_is_private: true, action: "reject" } ] else [] end)
+                rules: (if $blk_priv then [ resolve_rule, { ip_is_private: true, action: "reject" } ] else [] end)
             }
         }
         ' "$LSB_DB_FILE" > "$tmp_cfg" || { rm -f "$tmp_cfg"; log_err "渲染 sing-box 配置失败。"; return 1; }
 
-    # Validate candidate config with sing-box binary when installed
     if [ -x "$LSB_SINGBOX_BIN" ]; then
         if ! "$LSB_SINGBOX_BIN" check -c "$tmp_cfg" >/dev/null 2>&1; then
             log_err "sing-box 配置预检失败！详细输出如下："
@@ -380,10 +384,9 @@ engine_render_config() {
     return 0
 }
 
-# Install/refresh systemd unit or OpenRC init script with dynamic GOMEMLIMIT/GOGC
 engine_install_service() {
-    local ram_mb profile_str tier memlimit gogc procs run_user
-    [ -z "$LSB_INIT" ] && os_detect
+    local ram_mb profile_str tier memlimit gogc procs run_user nofile
+    [ "$LSB_INIT" = "none" ] && os_detect
 
     ram_mb="$(os_detect_ram_mb)"
     profile_str="$(os_ram_profile_params "$ram_mb")"
@@ -391,8 +394,8 @@ engine_install_service() {
     memlimit="$(printf '%s' "$profile_str" | awk '{print $2}')"
     gogc="$(printf '%s' "$profile_str" | awk '{print $3}')"
     procs="$(printf '%s' "$profile_str" | awk '{print $4}')"
+    nofile="$(os_safe_nofile_limit)"
 
-    # Update detected RAM in db if present
     if [ -f "$LSB_DB_FILE" ]; then
         db_mutate --argjson r "$ram_mb" --arg t "$tier" '.meta.ram_mb = $r | .meta.ram_tier = $t' >/dev/null 2>&1 || true
     fi
@@ -404,8 +407,10 @@ engine_install_service() {
     engine_fix_permissions
 
     if [ "$LSB_INIT" = "systemd" ]; then
-        local procs_line=""
+        local procs_line="" oom_line=""
         [ "$procs" -gt 0 ] && procs_line="Environment=GOMAXPROCS=${procs}"
+        # Only set negative OOMScoreAdjust outside unprivileged containers
+        [ "$LSB_IS_LXC" -eq 0 ] && oom_line="OOMScoreAdjust=-500"
         cat > "/etc/systemd/system/${LSB_SVC_NAME}.service" <<EOF
 [Unit]
 Description=lxc-singbox Ultra-Lightweight Proxy Service
@@ -423,8 +428,8 @@ ${procs_line}
 ExecStart=${LSB_SINGBOX_BIN} run -c ${LSB_CFG_FILE}
 Restart=on-failure
 RestartSec=5s
-LimitNOFILE=65535
-OOMScoreAdjust=-500
+LimitNOFILE=${nofile}
+${oom_line}
 
 [Install]
 WantedBy=multi-user.target
@@ -438,9 +443,15 @@ EOF
     if [ "$LSB_INIT" = "openrc" ]; then
         local env_exports="export GOMEMLIMIT=${memlimit} GOGC=${gogc}"
         [ "$procs" -gt 0 ] && env_exports="${env_exports} GOMAXPROCS=${procs}"
-        local user_line=""
-        [ "$run_user" != "root" ] && user_line="command_user=\"${run_user}:${run_user}\""
+        local user_line="" cap_line=""
+        if [ "$run_user" != "root" ]; then
+            user_line="command_user=\"${run_user}:${run_user}\""
+            cap_line='capabilities="^cap_net_bind_service"'
+        fi
 
+        # NOTE: supervisor=supervise-daemon runs foreground (no command_background=true);
+        # boot firewall/quota restore runs in start_pre BEFORE sing-box binds any port;
+        # no root-opened output_log to avoid conflicting ownership with sing-box log.output.
         cat > "/etc/init.d/${LSB_SVC_NAME}" <<EOF
 #!/sbin/openrc-run
 
@@ -449,12 +460,10 @@ description="lxc-singbox Ultra-Lightweight Proxy Service"
 command="${LSB_SINGBOX_BIN}"
 command_args="run -c ${LSB_CFG_FILE}"
 ${user_line}
+${cap_line}
 supervisor="supervise-daemon"
-command_background=true
 pidfile="/run/${LSB_SVC_NAME}.pid"
-output_log="${LSB_SINGBOX_LOG}"
-error_log="${LSB_SINGBOX_LOG}"
-rc_ulimit="-n 65535"
+rc_ulimit="-n ${nofile}"
 
 depend() {
     need net
@@ -464,6 +473,9 @@ depend() {
 start_pre() {
     ${env_exports}
     mkdir -p "${LSB_LOG_DIR}"
+    if [ -x "${LSB_BIN_PATH}" ] && [ -z "\${LSB_SKIP_START_PRE_BOOT:-}" ]; then
+        "${LSB_BIN_PATH}" __boot >/dev/null 2>&1 || true
+    fi
 }
 EOF
         chmod +x "/etc/init.d/${LSB_SVC_NAME}"
@@ -477,7 +489,7 @@ EOF
 }
 
 engine_start() {
-    [ -z "$LSB_INIT" ] && os_detect
+    [ "$LSB_INIT" = "none" ] && os_detect
     if [ ! -x "$LSB_SINGBOX_BIN" ]; then
         log_err "sing-box 内核未安装。"
         return 1
@@ -487,7 +499,7 @@ engine_start() {
     if [ "$LSB_INIT" = "systemd" ]; then
         systemctl start "$LSB_SVC_NAME"
     elif [ "$LSB_INIT" = "openrc" ]; then
-        rc-service "$LSB_SVC_NAME" start
+        LSB_SKIP_START_PRE_BOOT=1 rc-service "$LSB_SVC_NAME" start
     else
         log_warn "无可用 init 系统。"
         return 1
@@ -495,16 +507,24 @@ engine_start() {
 }
 
 engine_stop() {
-    [ -z "$LSB_INIT" ] && os_detect
+    [ "$LSB_INIT" = "none" ] && os_detect
     if [ "$LSB_INIT" = "systemd" ]; then
         systemctl stop "$LSB_SVC_NAME" 2>/dev/null || true
     elif [ "$LSB_INIT" = "openrc" ]; then
         rc-service "$LSB_SVC_NAME" stop 2>/dev/null || true
     fi
+    # Ensure no orphaned sing-box process survives
+    local pid
+    pid="$(os_find_singbox_pid 2>/dev/null || true)"
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+        sleep 1
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    fi
 }
 
 engine_restart() {
-    [ -z "$LSB_INIT" ] && os_detect
+    [ "$LSB_INIT" = "none" ] && os_detect
     if [ ! -x "$LSB_SINGBOX_BIN" ]; then
         log_err "sing-box 内核未安装。"
         return 1
@@ -513,20 +533,25 @@ engine_restart() {
     if [ "$LSB_INIT" = "systemd" ]; then
         systemctl restart "$LSB_SVC_NAME"
     elif [ "$LSB_INIT" = "openrc" ]; then
-        rc-service "$LSB_SVC_NAME" restart
+        LSB_SKIP_START_PRE_BOOT=1 rc-service "$LSB_SVC_NAME" restart
     else
         log_warn "无可用 init 系统。"
         return 1
     fi
-    sleep 1
-    if os_find_singbox_pid >/dev/null 2>&1; then
-        return 0
-    fi
+
+    # Poll up to 5 seconds (avoids false rollback on CPU-throttled 65MB LXC)
+    local tries=0
+    while [ "$tries" -lt 5 ]; do
+        if os_find_singbox_pid >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        tries=$((tries + 1))
+    done
     log_err "sing-box 启动后未检测到存活进程，请检查日志！"
     return 1
 }
 
-# Render config + apply firewall + restart sing-box safely
 engine_apply_all() {
     engine_render_config || return 1
     if command -v fw_apply >/dev/null 2>&1; then
@@ -581,7 +606,7 @@ engine_check_and_upgrade() {
 
 engine_show_status() {
     local ver pid rss ram_total ram_used profile_str tier memlimit gogc state
-    [ -z "$LSB_INIT" ] && os_detect
+    [ "$LSB_INIT" = "none" ] && os_detect
     ver="$(engine_current_version 2>/dev/null || echo "未安装")"
     pid="$(os_find_singbox_pid 2>/dev/null || true)"
     ram_total="$(os_detect_ram_mb)"
@@ -622,7 +647,7 @@ engine_show_status() {
     fi
 
     printf '\n%s--- 最近日志 (最多 15 行) ---%s\n' "$C_CYAN" "$C_RESET"
-    if [ -s "$LSB_SINGBOX_LOG" ]; then
+    if [ -s "$LSB_SINGBOX_LOG" ] && [ ! -L "$LSB_SINGBOX_LOG" ]; then
         tail -n 15 "$LSB_SINGBOX_LOG"
     elif [ "$LSB_INIT" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
         journalctl -u "$LSB_SVC_NAME" -n 15 --no-pager 2>/dev/null || printf '  (无日志)\n'
@@ -631,28 +656,31 @@ engine_show_status() {
     fi
 }
 
-# Truncate sing-box log if > 2MB (protects tiny LXC disks)
+# Symlink-safe log truncation (> 2MB -> keep last 200 lines)
 engine_trim_log() {
     [ ! -f "$LSB_SINGBOX_LOG" ] && return 0
+    [ -L "$LSB_SINGBOX_LOG" ] && return 0
     local sz
     sz="$(wc -c < "$LSB_SINGBOX_LOG" 2>/dev/null || echo 0)"
     if is_uint "$sz" && [ "$sz" -gt 2097152 ]; then
         local tmp
-        tmp="$(mktemp)" || return 0
+        tmp="$(mktemp "${LSB_LOG_DIR}/.trim.XXXXXX")" || return 0
         tail -n 200 "$LSB_SINGBOX_LOG" > "$tmp" 2>/dev/null || true
-        cat "$tmp" > "$LSB_SINGBOX_LOG" 2>/dev/null || true
+        if [ ! -L "$LSB_SINGBOX_LOG" ]; then
+            cat "$tmp" > "$LSB_SINGBOX_LOG" 2>/dev/null || true
+        fi
         rm -f "$tmp"
     fi
 }
 
-# Uninstall ONLY sing-box kernel and its service unit (with double confirmation)
 engine_uninstall_kernel() {
     printf '\n%s[警告] 即将卸载 sing-box 内核及相关系统服务！%s\n' "$C_YELLOW" "$C_RESET"
     printf '将清理：\n'
     printf '  - 停止并移除系统服务 (%s)\n' "$LSB_SVC_NAME"
+    printf '  - 清理独立防火墙表 (table inet %s)\n' "$LSB_NFT_TABLE"
     printf '  - 删除内核二进制 (%s)\n' "$LSB_SINGBOX_BIN"
     printf '  - 删除生成的运行配置 (%s)\n' "$LSB_CFG_FILE"
-    printf '  (您的用户列表与节点数据 %s 默认保留，便于后续重装内核恢复)\n\n' "$LSB_DB_FILE"
+    printf '  (您的节点/租户数据库 %s 默认保留，便于后续重装内核恢复)\n\n' "$LSB_DB_FILE"
 
     if ! confirm_yn "第一步确认：确定要卸载 sing-box 内核吗？" "n"; then
         log_info "已取消卸载内核。"
@@ -667,6 +695,7 @@ engine_uninstall_kernel() {
     fi
 
     engine_stop
+    fw_teardown
     if [ "$LSB_INIT" = "systemd" ]; then
         systemctl disable "$LSB_SVC_NAME" >/dev/null 2>&1 || true
         rm -f "/etc/systemd/system/${LSB_SVC_NAME}.service"
@@ -675,6 +704,6 @@ engine_uninstall_kernel() {
         rc-update del "$LSB_SVC_NAME" default >/dev/null 2>&1 || true
         rm -f "/etc/init.d/${LSB_SVC_NAME}"
     fi
-    rm -f "$LSB_SINGBOX_BIN" "${LSB_SINGBOX_BIN}.bak" "$LSB_CFG_FILE"
-    log_ok "sing-box 内核已卸载。"
+    rm -f "$LSB_SINGBOX_BIN" "${LSB_SINGBOX_BIN}.bak" "$LSB_CFG_FILE" "/run/${LSB_SVC_NAME}.pid"
+    log_ok "sing-box 内核与代理防火墙规则已卸载。"
 }

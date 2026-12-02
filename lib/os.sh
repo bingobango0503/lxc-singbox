@@ -1,7 +1,7 @@
 #!/bin/sh
 # lxc-singbox - os.sh
 # Debian (systemd/apt) + Alpine (OpenRC/apk/BusyBox/musl) abstraction,
-# LXC cgroup RAM/PID probing, tracked dependency management, and safe I/O.
+# LXC cgroup RAM/PID probing, safe dependency tracking, symlink-safe tar extraction, and sysctl tuning.
 
 LSB_OS="unknown"
 LSB_PKG_MGR=""
@@ -12,15 +12,12 @@ LSB_IS_LXC=0
 LSB_APT_UPDATED=0
 
 os_detect() {
-    # OS detection
     if [ -f /etc/alpine-release ]; then
         LSB_OS="alpine"
     elif [ -f /etc/os-release ]; then
-        # shellcheck disable=SC1091
         LSB_OS="$(awk -F= '/^ID=/{gsub(/"/,"",$2); print $2; exit}' /etc/os-release)"
     fi
 
-    # Package manager
     if command -v apk >/dev/null 2>&1; then
         LSB_PKG_MGR="apk"
     elif command -v apt-get >/dev/null 2>&1; then
@@ -29,7 +26,6 @@ os_detect() {
         LSB_PKG_MGR=""
     fi
 
-    # Live Init system detection (systemd vs OpenRC)
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         LSB_INIT="systemd"
     elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
@@ -38,7 +34,6 @@ os_detect() {
         LSB_INIT="none"
     fi
 
-    # CPU architecture mapped to sing-box release naming
     case "$(uname -m)" in
         x86_64|amd64)   LSB_ARCH="amd64" ;;
         aarch64|arm64)  LSB_ARCH="arm64" ;;
@@ -47,7 +42,6 @@ os_detect() {
         *)              LSB_ARCH="$(uname -m)" ;;
     esac
 
-    # Musl detection (Alpine)
     LSB_IS_MUSL=0
     for _m in /lib/ld-musl-*.so.1; do
         if [ -e "$_m" ]; then
@@ -56,7 +50,6 @@ os_detect() {
         fi
     done
 
-    # Container / LXC detection
     LSB_IS_LXC=0
     if [ -f /.dockerenv ] || [ -f /proc/user_beancounters ]; then
         LSB_IS_LXC=1
@@ -69,12 +62,11 @@ os_detect() {
     fi
 }
 
-# Read real container RAM in MiB (cgroup v2 -> cgroup v1 -> /proc/meminfo)
+# Read real container RAM in MiB (cgroup v2 -> cgroup v1 -> /proc/meminfo; 32-bit shell safe via awk)
 os_detect_ram_mb() {
     local mem_total_kb cg_bytes cg_mb host_mb
     mem_total_kb="$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 131072)"
-    host_mb=$((mem_total_kb / 1024))
-    [ "$host_mb" -lt 32 ] && host_mb=64
+    host_mb="$(LC_ALL=C awk -v k="$mem_total_kb" 'BEGIN { m = int(k / 1024); if (m < 32) m = 64; print m }')"
 
     cg_bytes=""
     if [ -r /sys/fs/cgroup/memory.max ]; then
@@ -83,20 +75,20 @@ os_detect_ram_mb() {
         cg_bytes="$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)"
     fi
 
-    if is_uint "$cg_bytes" && [ "$cg_bytes" -gt 0 ]; then
-        # Ignore unrealistically huge "unlimited" cgroup values (> 1 TiB)
-        if awk -v b="$cg_bytes" 'BEGIN { exit (b < 1099511627776 ? 0 : 1) }'; then
-            cg_mb="$(awk -v b="$cg_bytes" 'BEGIN { printf "%d\n", b / 1048576 }')"
-            if [ "$cg_mb" -ge 32 ] && [ "$cg_mb" -lt "$host_mb" ]; then
-                echo "$cg_mb"
-                return 0
-            fi
-        fi
+    if is_uint "$cg_bytes"; then
+        cg_mb="$(LC_ALL=C awk -v b="$cg_bytes" -v hm="$host_mb" 'BEGIN {
+            if (b > 0 && b < 1099511627776) {
+                m = int(b / 1048576)
+                if (m >= 32 && m < hm) { print m; exit 0 }
+            }
+            print hm
+        }')"
+        echo "$cg_mb"
+        return 0
     fi
     echo "$host_mb"
 }
 
-# Read current container memory usage in MiB
 os_current_ram_used_mb() {
     local cur=""
     if [ -r /sys/fs/cgroup/memory.current ]; then
@@ -104,35 +96,31 @@ os_current_ram_used_mb() {
     elif [ -r /sys/fs/cgroup/memory/memory.usage_in_bytes ]; then
         cur="$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null || true)"
     fi
-    if is_uint "$cur" && [ "$cur" -gt 0 ]; then
-        awk -v b="$cur" 'BEGIN { printf "%.1f\n", b / 1048576 }'
+    if is_uint "$cur" && num_gt "$cur" 0; then
+        LC_ALL=C awk -v b="$cur" 'BEGIN { printf "%.1f\n", b / 1048576 }'
         return 0
     fi
-    awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END {
+    LC_ALL=C awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END {
         if (t > 0) printf "%.1f\n", (t - a) / 1024
         else print "0.0"
     }' /proc/meminfo 2>/dev/null
 }
 
-# Read process VmRSS in MiB by PID
 os_pid_rss_mb() {
     local pid="${1:-}"
     [ -z "$pid" ] && echo "0.0" && return 0
     if [ -r "/proc/${pid}/status" ]; then
-        awk '/^VmRSS:/{printf "%.1f\n", $2 / 1024; found=1; exit} END{if(!found) print "0.0"}' "/proc/${pid}/status" 2>/dev/null
+        LC_ALL=C awk '/^VmRSS:/{printf "%.1f\n", $2 / 1024; found=1; exit} END{if(!found) print "0.0"}' "/proc/${pid}/status" 2>/dev/null
     else
         echo "0.0"
     fi
 }
 
-# Compute Go runtime tuning variables for given RAM (MiB)
-# Outputs: "TIER GOMEMLIMIT GOGC GOMAXPROCS"
 os_ram_profile_params() {
     local ram_mb="${1:-128}"
     local limit_mb gogc procs tier
     if [ "$ram_mb" -le 96 ]; then
         tier="ultra"
-        # Keep tight ceiling on 64-96MB LXC: ~55% of RAM, floor 32MiB, cap 48MiB
         limit_mb=$((ram_mb * 55 / 100))
         [ "$limit_mb" -lt 32 ] && limit_mb=32
         [ "$limit_mb" -gt 48 ] && limit_mb=48
@@ -153,7 +141,17 @@ os_ram_profile_params() {
     printf '%s %sMiB %s %s\n' "$tier" "$limit_mb" "$gogc" "$procs"
 }
 
-# Check if a distro package is currently installed
+# Safe file-descriptor limit capped by container hard limit (prevents unprivileged LXC ulimit failure)
+os_safe_nofile_limit() {
+    local hard
+    hard="$(ulimit -Hn 2>/dev/null || echo 65535)"
+    if is_uint "$hard" && [ "$hard" -gt 0 ] && [ "$hard" -lt 65535 ]; then
+        echo "$hard"
+    else
+        echo "65535"
+    fi
+}
+
 pkg_is_installed() {
     local pkg="$1"
     if [ "$LSB_PKG_MGR" = "apk" ]; then
@@ -165,7 +163,6 @@ pkg_is_installed() {
     fi
 }
 
-# Map logical capability name to distro package name
 pkg_map_name() {
     local logical="$1"
     if [ "$LSB_PKG_MGR" = "apk" ]; then
@@ -201,9 +198,12 @@ pkg_map_name() {
     fi
 }
 
-# Record a newly auto-installed package into .installed_pkgs (deduplicated)
+# Record auto-installed package (excludes core system TLS root package ca-certificates to never break host HTTPS)
 pkg_record_installed() {
     local pkg="$1"
+    case "$pkg" in
+        ca-certificates) return 0 ;;
+    esac
     mkdir -p "$LSB_ETC_DIR"
     touch "$LSB_PKG_LOG"
     chmod 600 "$LSB_PKG_LOG" 2>/dev/null || true
@@ -212,10 +212,8 @@ pkg_record_installed() {
     fi
 }
 
-# Install one or more logical packages ONLY if missing; record newly installed ones
 pkg_install_tracked() {
-    local missing=""
-    local logical real_pkg
+    local missing="" logical real_pkg
 
     [ -z "$LSB_PKG_MGR" ] && os_detect
     if [ -z "$LSB_PKG_MGR" ]; then
@@ -237,7 +235,6 @@ pkg_install_tracked() {
     if [ "$LSB_PKG_MGR" = "apk" ]; then
         # shellcheck disable=SC2086
         if ! apk add --no-cache $missing >/dev/null 2>&1; then
-            # Retry once with output visible for troubleshooting
             # shellcheck disable=SC2086
             apk add --no-cache $missing || return 1
         fi
@@ -261,105 +258,178 @@ pkg_install_tracked() {
     return 0
 }
 
-# List tracked auto-installed packages that are still present on the system
 pkg_list_tracked_present() {
     [ ! -f "$LSB_PKG_LOG" ] && return 0
     local p
     while IFS= read -r p || [ -n "$p" ]; do
         [ -z "$p" ] && continue
+        case "$p" in ca-certificates) continue ;; esac
         if pkg_is_installed "$p"; then
             printf '%s\n' "$p"
         fi
     done < "$LSB_PKG_LOG"
 }
 
-# Remove all tracked auto-installed packages
+# Safe removal: checks reverse dependencies so unrelated host packages are NEVER cascade-deleted
 pkg_remove_tracked() {
-    local pkgs="" p
+    local safe_pkgs="" skipped="" p rdeps
     [ -z "$LSB_PKG_MGR" ] && os_detect
     for p in $(pkg_list_tracked_present); do
-        pkgs="${pkgs} ${p}"
+        if [ "$LSB_PKG_MGR" = "apt" ] && command -v apt-cache >/dev/null 2>&1; then
+            rdeps="$(apt-cache rdepends --installed "$p" 2>/dev/null | awk 'NR>2 && $1 !~ /^\|?'"$p"'$/ {print $1}' | head -n 1)"
+            if [ -n "$rdeps" ]; then
+                skipped="${skipped} ${p}(被${rdeps}依赖)"
+                continue
+            fi
+        elif [ "$LSB_PKG_MGR" = "apk" ]; then
+            rdeps="$(apk info -R "$p" 2>/dev/null | awk 'NR>1 && NF>0 {print $1}' | head -n 1)"
+            if [ -n "$rdeps" ]; then
+                skipped="${skipped} ${p}(被${rdeps}依赖)"
+                continue
+            fi
+        fi
+        safe_pkgs="${safe_pkgs} ${p}"
     done
-    pkgs="$(printf '%s' "$pkgs" | sed 's/^ *//')"
-    [ -z "$pkgs" ] && return 0
 
-    log_info "正在卸载脚本自动安装的依赖包: ${pkgs}"
+    skipped="$(printf '%s' "$skipped" | sed 's/^ *//')"
+    [ -n "$skipped" ] && log_warn "以下依赖包已被系统其他软件依赖，为避免误删已保留: ${skipped}"
+
+    safe_pkgs="$(printf '%s' "$safe_pkgs" | sed 's/^ *//')"
+    [ -z "$safe_pkgs" ] && return 0
+
+    log_info "正在安全卸载脚本自动安装的依赖包: ${safe_pkgs}"
     if [ "$LSB_PKG_MGR" = "apk" ]; then
         # shellcheck disable=SC2086
-        apk del $pkgs || log_warn "部分依赖包卸载时出现警告，请按需手动检查。"
+        apk del $safe_pkgs || log_warn "部分依赖包卸载时出现警告，请按需手动检查。"
     elif [ "$LSB_PKG_MGR" = "apt" ]; then
+        # Never pass --auto-remove to avoid cascade removal of unrelated host packages
         # shellcheck disable=SC2086
-        DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove $pkgs || log_warn "部分依赖包卸载时出现警告，请按需手动检查。"
+        DEBIAN_FRONTEND=noninteractive apt-get remove -y $safe_pkgs || log_warn "部分依赖包卸载时出现警告，请按需手动检查。"
     fi
 }
 
-# Portable HTTPS GET to stdout (curl preferred, fallback to wget; never skips TLS verify)
+# Verified HTTPS GET to stdout (curl preferred; GNU wget fallback; warns/avoids unverified BusyBox wget)
 http_get() {
     local url="$1"
     local timeout="${2:-15}"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --connect-timeout "$timeout" --max-time "$((timeout * 2))" "$url"
+    elif command -v wget >/dev/null 2>&1 && wget --help 2>&1 | grep -q -- '--tries'; then
+        wget -qO- --timeout="$timeout" --tries=2 "$url"
     elif command -v wget >/dev/null 2>&1; then
-        if wget --help 2>&1 | grep -q -- '--tries'; then
-            wget -qO- --timeout="$timeout" --tries=2 "$url"
-        else
-            wget -qO- -T "$timeout" "$url"
-        fi
+        log_warn "未检测到 curl，当前 BusyBox wget 不校验 TLS 证书，建议安装 curl。"
+        wget -qO- -T "$timeout" "$url"
     else
         log_err "未找到 curl 或 wget，无法下载资源。"
         return 1
     fi
 }
 
-# Portable HTTPS download to file
 http_download() {
     local url="$1"
     local dest="$2"
     local timeout="${3:-20}"
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL --connect-timeout "$timeout" --max-time "$((timeout * 6))" -o "$dest" "$url"
+    elif command -v wget >/dev/null 2>&1 && wget --help 2>&1 | grep -q -- '--tries'; then
+        wget -qO "$dest" --timeout="$timeout" --tries=2 "$url"
     elif command -v wget >/dev/null 2>&1; then
-        if wget --help 2>&1 | grep -q -- '--tries'; then
-            wget -qO "$dest" --timeout="$timeout" --tries=2 "$url"
-        else
-            wget -qO "$dest" -T "$timeout" "$url"
-        fi
+        log_warn "未检测到 curl，当前 BusyBox wget 不校验 TLS 证书，建议安装 curl。"
+        wget -qO "$dest" -T "$timeout" "$url"
     else
         log_err "未找到 curl 或 wget，无法下载文件。"
         return 1
     fi
 }
 
-# Safe tar.gz extraction: checks path traversal and uses -o (no chown) for unprivileged LXC
+# Hardened tar.gz extraction: rejects path traversal, symlinks, hardlinks, device nodes, FIFOs; uses -o (no chown)
 safe_tar_extract() {
     local archive="$1"
     local dest="$2"
-    local list_tmp entry
+    local list_tmp verb_tmp entry line mode
 
     mkdir -p "$dest"
     list_tmp="$(mktemp)" || return 1
-    if ! tar -tzf "$archive" > "$list_tmp" 2>/dev/null; then
-        rm -f "$list_tmp"
+    verb_tmp="$(mktemp)" || { rm -f "$list_tmp"; return 1; }
+
+    if ! tar -tzf "$archive" > "$list_tmp" 2>/dev/null || ! tar -tvzf "$archive" > "$verb_tmp" 2>/dev/null; then
+        rm -f "$list_tmp" "$verb_tmp"
         log_err "无法读取压缩包内容，文件可能已损坏。"
         return 1
     fi
 
-    # Verify archive paths do not escape target directory
+    # 1. Verify no path traversal or absolute paths
     while IFS= read -r entry; do
         case "$entry" in
             /*|../*|*/../*|*/..|..)
-                rm -f "$list_tmp"
+                rm -f "$list_tmp" "$verb_tmp"
                 log_err "压缩包包含不安全路径，已拒绝解压: $entry"
                 return 1
                 ;;
         esac
     done < "$list_tmp"
-    rm -f "$list_tmp"
 
-    tar -oxzf "$archive" -C "$dest"
+    # 2. Verify only regular files (-) and directories (d): reject symlinks (l), hardlinks (h), devices (b/c), FIFOs (p)
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        mode="$(printf '%s' "$line" | cut -c1)"
+        case "$mode" in
+            -|d) ;;
+            *)
+                rm -f "$list_tmp" "$verb_tmp"
+                log_err "压缩包包含非普通文件/目录（疑似符号链接或设备文件），已拒绝解压。"
+                return 1
+                ;;
+        esac
+        case "$line" in
+            *" -> "*|*" link to "*)
+                rm -f "$list_tmp" "$verb_tmp"
+                log_err "压缩包包含链接项，已拒绝解压。"
+                return 1
+                ;;
+        esac
+    done < "$verb_tmp"
+
+    rm -f "$list_tmp" "$verb_tmp"
+    tar -oxzf "$archive" -C "$dest" || return 1
+
+    # 3. Post-extraction symlink assertion
+    if [ -n "$(find "$dest" -type l 2>/dev/null | head -n 1)" ]; then
+        rm -rf "$dest"
+        log_err "解压后检测到非法符号链接，已清理并中止。"
+        return 1
+    fi
+    return 0
 }
 
-# Detect public IPv4 (rejecting private/invalid output)
+# Reject RFC1918 / loopback / CGNAT / link-local IPv4
+os_is_public_ipv4() {
+    is_valid_ipv4_or_cidr "$1" || return 1
+    case "$1" in */*) return 1 ;; esac
+    LC_ALL=C awk -v ip="$1" 'BEGIN {
+        split(ip, o, ".")
+        a=o[1]+0; b=o[2]+0
+        if (a==0 || a==10 || a==127 || a>=224) exit 1
+        if (a==100 && b>=64 && b<=127) exit 1
+        if (a==169 && b==254) exit 1
+        if (a==172 && b>=16 && b<=31) exit 1
+        if (a==192 && b==168) exit 1
+        exit 0
+    }'
+}
+
+# Reject loopback / link-local / ULA / NAT64 IPv6
+os_is_public_ipv6() {
+    is_valid_ipv6_or_cidr "$1" || return 1
+    case "$1" in */*) return 1 ;; esac
+    local lo
+    lo="$(printf '%s' "$1" | tr 'A-F' 'a-f')"
+    case "$lo" in
+        ::|::1|fe80:*|fc*|fd*|64:ff9b:*|::ffff:*) return 1 ;;
+    esac
+    return 0
+}
+
 os_detect_ipv4() {
     local ip="" url
     for url in "https://api4.ipify.org" "https://ipv4.icanhazip.com" "https://v4.ident.me"; do
@@ -368,21 +438,19 @@ os_detect_ipv4() {
         else
             ip="$(http_get "$url" 5 2>/dev/null | tr -d ' \r\n')"
         fi
-        if is_valid_ipv4_or_cidr "$ip" && ! printf '%s' "$ip" | grep -q '/'; then
+        if os_is_public_ipv4 "$ip"; then
             printf '%s\n' "$ip"
             return 0
         fi
     done
-    # Fallback to Cloudflare trace
     ip="$(http_get "https://1.1.1.1/cdn-cgi/trace" 5 2>/dev/null | awk -F= '/^ip=/{print $2; exit}' | tr -d ' \r\n')"
-    if is_valid_ipv4_or_cidr "$ip" && ! printf '%s' "$ip" | grep -q '/'; then
+    if os_is_public_ipv4 "$ip"; then
         printf '%s\n' "$ip"
         return 0
     fi
     return 1
 }
 
-# Detect public IPv6 (rejecting NAT64 IPv4-mapped ::ffff: / 64:ff9b::)
 os_detect_ipv6() {
     local ip="" url
     for url in "https://api6.ipify.org" "https://ipv6.icanhazip.com" "https://v6.ident.me"; do
@@ -391,49 +459,46 @@ os_detect_ipv6() {
         else
             ip="$(http_get "$url" 5 2>/dev/null | tr -d ' \r\n')"
         fi
-        case "$ip" in
-            *:*:*)
-                case "$ip" in
-                    64:ff9b:*|::ffff:*) continue ;;
-                esac
-                if is_valid_ipv6_or_cidr "$ip" && ! printf '%s' "$ip" | grep -q '/'; then
-                    printf '%s\n' "$ip"
-                    return 0
-                fi
-                ;;
-        esac
+        if os_is_public_ipv6 "$ip"; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
     done
     return 1
 }
 
-# Detect SSH listening ports (sshd_config + current SSH_CONNECTION) to prevent lockout
+# Detect SSH listening ports (sshd_config, Port=NNNN, Dropbear /etc/conf.d/dropbear, and live $SSH_CONNECTION)
 os_detect_ssh_ports() {
     local ports="" f p
     if [ -n "${SSH_CONNECTION:-}" ]; then
         p="$(printf '%s' "$SSH_CONNECTION" | awk '{print $4}')"
-        is_valid_port "$p" && ports="${ports} ${p}"
+        is_valid_port "$p" && ports="${ports} $(norm_uint "$p")"
     fi
     for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
         [ -r "$f" ] || continue
-        for p in $(awk 'tolower($1)=="port"{print $2}' "$f" 2>/dev/null); do
-            is_valid_port "$p" && ports="${ports} ${p}"
+        for p in $(awk '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]=]+[0-9]+/{ sub(/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]=]+/, ""); print $1 }' "$f" 2>/dev/null); do
+            is_valid_port "$p" && ports="${ports} $(norm_uint "$p")"
         done
     done
+    if [ -r /etc/conf.d/dropbear ]; then
+        for p in $(grep -oE -- '-p[[:space:]]*[0-9]+' /etc/conf.d/dropbear 2>/dev/null | sed 's/[^0-9]//g'); do
+            is_valid_port "$p" && ports="${ports} $(norm_uint "$p")"
+        done
+    fi
     if [ -z "$ports" ]; then
         ports="22"
     fi
-    printf '%s\n' $ports | sort -u | tr '\n' ' ' | sed 's/ *$//'
+    printf '%s\n' $ports | sort -un | tr '\n' ' ' | sed 's/ *$//'
 }
 
-# Check if TCP or UDP port is currently bound on the system
 os_port_in_use() {
-    local port="$1"
+    local port
+    port="$(norm_uint "$1")" || return 1
     if command -v ss >/dev/null 2>&1; then
         ss -H -lntu 2>/dev/null | awk '{print $5}' | grep -qE "[:.]${port}$" && return 0
         return 1
     fi
-    # Pure /proc/net fallback (works even on bare Alpine without iproute2)
-    local hex_port
+    local hex_port _f
     hex_port="$(printf '%04X' "$port")"
     for _f in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
         [ -r "$_f" ] || continue
@@ -444,7 +509,6 @@ os_port_in_use() {
     return 1
 }
 
-# Pick a random high port (20000-59999) unused by OS and db.json
 os_pick_high_port() {
     local attempt=0 p
     while [ "$attempt" -lt 80 ]; do
@@ -452,6 +516,9 @@ os_pick_high_port() {
         attempt=$((attempt + 1))
         if [ -f "$LSB_DB_FILE" ] && command -v jq >/dev/null 2>&1; then
             if jq -e --argjson p "$p" '.nodes[]? | select(.listen_port == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
+                continue
+            fi
+            if jq -e --argjson p "$p" '.security.ssh_ports[]? | select(. == $p)' "$LSB_DB_FILE" >/dev/null 2>&1; then
                 continue
             fi
         fi
@@ -463,7 +530,6 @@ os_pick_high_port() {
     echo "34567"
 }
 
-# Check if dual-stack "::" listening works cleanly
 os_listen_addr() {
     if [ -r /proc/sys/net/ipv6/bindv6only ]; then
         local b6
@@ -476,16 +542,18 @@ os_listen_addr() {
     echo "0.0.0.0"
 }
 
-# Create dedicated unprivileged system user for sing-box (enables nft meta skuid anti-abuse)
+# Create dedicated unprivileged system user (explicit parentheses fix Alpine + shadow precedence bug)
 os_ensure_service_user() {
     if id "$LSB_SVC_USER" >/dev/null 2>&1; then
         return 0
     fi
-    if [ "$LSB_OS" = "alpine" ] || command -v adduser >/dev/null 2>&1 && ! command -v useradd >/dev/null 2>&1; then
+    local nologin="/sbin/nologin"
+    [ -x /usr/sbin/nologin ] && nologin="/usr/sbin/nologin"
+    if [ "$LSB_OS" = "alpine" ] || (command -v adduser >/dev/null 2>&1 && ! command -v useradd >/dev/null 2>&1); then
         addgroup -S "$LSB_SVC_USER" >/dev/null 2>&1 || true
-        adduser -S -D -H -s /sbin/nologin -G "$LSB_SVC_USER" "$LSB_SVC_USER" >/dev/null 2>&1 || true
+        adduser -S -D -H -s "$nologin" -G "$LSB_SVC_USER" "$LSB_SVC_USER" >/dev/null 2>&1 || true
     elif command -v useradd >/dev/null 2>&1; then
-        useradd -r -M -s /usr/sbin/nologin "$LSB_SVC_USER" >/dev/null 2>&1 || true
+        useradd -r -M -s "$nologin" "$LSB_SVC_USER" >/dev/null 2>&1 || true
     fi
     id "$LSB_SVC_USER" >/dev/null 2>&1
 }
@@ -502,13 +570,11 @@ os_remove_service_user() {
     fi
 }
 
-# Find running sing-box PID (scans /proc first so OpenRC supervise-daemon PID is never confused with sing-box)
 os_find_singbox_pid() {
     local d pid
     for d in /proc/[0-9]*; do
         [ -r "${d}/cmdline" ] || continue
         if tr '\0' ' ' < "${d}/cmdline" 2>/dev/null | grep -q "${LSB_SINGBOX_BIN}.*${LSB_CFG_FILE}"; then
-            # Skip wrapper/supervisor processes like OpenRC supervise-daemon
             if [ -r "${d}/comm" ]; then
                 case "$(cat "${d}/comm" 2>/dev/null || true)" in
                     *supervise*|sh|ash|dash|bash) continue ;;
@@ -531,14 +597,11 @@ os_find_singbox_pid() {
     return 1
 }
 
-# LXC-safe mild TCP tuning: probes writability, explains each parameter clearly,
-# never touches swap/kernel, and caps buffers proportionally for small LXC RAM.
-# Pass quiet=1 for silent boot-time restore.
+# LXC-safe mild TCP tuning: writes directly to /proc/sys/ (does not require procps/sysctl binary!)
 os_apply_lxc_safe_tuning() {
     local quiet="${1:-0}"
     local ram_mb rmem_max
     ram_mb="$(os_detect_ram_mb)"
-    # Proportional modest buffer cap (512KB on 65MB LXC, 1MB on 128MB, 2MB on 256MB+)
     if [ "$ram_mb" -le 96 ]; then
         rmem_max=524288
     elif [ "$ram_mb" -le 256 ]; then
@@ -566,7 +629,7 @@ os_apply_lxc_safe_tuning() {
         key="${kv%%=*}"
         val="${kv#*=}"
         path="/proc/sys/$(printf '%s' "$key" | tr '.' '/')"
-        if [ -w "$path" ] && sysctl -qw "${key}=${val}" 2>/dev/null; then
+        if [ -w "$path" ] && (printf '%s\n' "$val" > "$path") 2>/dev/null; then
             applied=$((applied + 1))
             [ "$quiet" != "1" ] && printf '  %s[已生效]%s   %s=%s  — %s\n' "$C_GREEN" "$C_RESET" "$key" "$val" "$desc"
         else
@@ -583,7 +646,6 @@ os_apply_lxc_safe_tuning() {
     fi
 }
 
-# Setup periodic cron job (5-minute quota/expiry sync) & boot restore
 os_install_cron_jobs() {
     local cron_line="*/5 * * * * ${LSB_BIN_PATH} __cron >/dev/null 2>&1"
     local marker="# lxc-singbox-cron"
@@ -632,7 +694,7 @@ EOF
         return 0
     fi
 
-    # OpenRC / Alpine cron + local.d boot hook
+    # OpenRC / Alpine cron (boot restore runs inside /etc/init.d/lxc-singbox start_pre BEFORE sing-box starts!)
     if [ -d /etc/periodic ]; then
         mkdir -p /etc/crontabs
         tmp="$(mktemp)"
@@ -642,7 +704,6 @@ EOF
         printf '%s %s\n' "$cron_line" "$marker" >> "$tmp"
         mv -f "$tmp" /etc/crontabs/root
         chmod 600 /etc/crontabs/root 2>/dev/null || true
-        # Ensure crond is enabled if available
         if command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/crond ]; then
             rc-update add crond default >/dev/null 2>&1 || true
             rc-service crond status >/dev/null 2>&1 || rc-service crond start >/dev/null 2>&1 || true
@@ -655,15 +716,8 @@ EOF
         rm -f "$tmp"
     fi
 
-    # OpenRC boot restore hook
-    if [ -d /etc/local.d ]; then
-        cat > "/etc/local.d/${LSB_SVC_NAME}-boot.start" <<EOF
-#!/bin/sh
-${LSB_BIN_PATH} __boot >/dev/null 2>&1
-EOF
-        chmod +x "/etc/local.d/${LSB_SVC_NAME}-boot.start"
-        rc-update add local default >/dev/null 2>&1 || true
-    fi
+    # Clean up legacy local.d hook (boot restore now executes deterministically in init.d start_pre!)
+    rm -f "/etc/local.d/${LSB_SVC_NAME}-boot.start"
 }
 
 os_remove_cron_jobs() {

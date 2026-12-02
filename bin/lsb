@@ -20,7 +20,6 @@ if [ ! -f "${LSB_LIB_DIR}/core.sh" ]; then
     exit 1
 fi
 
-# Load core minimal modules first
 # shellcheck source=lib/core.sh
 . "${LSB_LIB_DIR}/core.sh"
 # shellcheck source=lib/os.sh
@@ -47,7 +46,6 @@ case "${1:-}" in
         ;;
 esac
 
-# Load interactive management modules on demand
 # shellcheck source=lib/protocol.sh
 . "${LSB_LIB_DIR}/protocol.sh"
 # shellcheck source=lib/user_node.sh
@@ -69,12 +67,9 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 db_init
-if db_repair_orphan_nodes; then
-    engine_apply_all >/dev/null 2>&1 || true
-fi
 
-# Re-attach tty if launched via piped shell
-if [ ! -t 0 ] && [ -r /dev/tty ]; then
+# Safely re-attach tty only if /dev/tty is actually openable (never aborts headless non-TTY runs)
+if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
     exec </dev/tty
 fi
 

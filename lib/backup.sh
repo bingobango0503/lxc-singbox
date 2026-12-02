@@ -1,6 +1,6 @@
 #!/bin/sh
 # lxc-singbox - backup.sh
-# One-click backup and migration across Debian/Alpine LXC containers.
+# Hardened one-click backup and cross-LXC restore/migration (symlink-safe + strict input re-validation).
 
 backup_create() {
     if [ ! -f "$LSB_DB_FILE" ]; then
@@ -8,7 +8,6 @@ backup_create() {
         return 1
     fi
 
-    # Flush latest kernel traffic counters into db.json before archiving
     quota_sync_counters >/dev/null 2>&1 || true
 
     mkdir -p "$LSB_BACKUP_DIR"
@@ -56,7 +55,7 @@ backup_restore() {
     if [ -z "$src_file" ]; then
         backup_list
         printf '\n'
-        prompt_input src_file "请输入要恢复的备份文件完整路径" ""
+        prompt_input src_file "请输入要恢复的备份文件完整路径" "" || return 0
     fi
 
     if [ -z "$src_file" ] || [ ! -f "$src_file" ]; then
@@ -71,54 +70,94 @@ backup_restore() {
         return 1
     fi
 
-    if [ ! -f "${stage}/db.json" ] || ! jq -e '.schema_version and (.users | type == "array") and (.nodes | type == "array")' "${stage}/db.json" >/dev/null 2>&1; then
+    # Strict validation of staged db.json & whitelist IPs (prevents nft injection via tampered backup!)
+    if [ ! -f "${stage}/db.json" ] || [ -L "${stage}/db.json" ] || ! db_validate_file "${stage}/db.json"; then
         rm -rf "$stage"
-        log_err "备份文件内缺少有效的 db.json，已中止恢复。"
+        log_err "备份文件内缺少合法的 db.json（或包含非法节点/端口字段），已中止恢复。"
         return 1
     fi
 
-    if ! confirm_yn "恢复将覆盖当前的用户列表、节点配置与证书，确定继续吗？" "n"; then
+    local wip
+    for wip in $(jq -r '.security.whitelist_ips[]?' "${stage}/db.json" 2>/dev/null); do
+        if ! is_valid_ip_or_cidr "$wip"; then
+            rm -rf "$stage"
+            log_err "备份文件白名单包含非法 IP/CIDR (${wip})，已拒绝恢复。"
+            return 1
+        fi
+    done
+
+    if ! confirm_yn "恢复将覆盖当前的节点数据与证书，确定继续吗？" "n"; then
         rm -rf "$stage"
         log_info "已取消恢复。"
         return 0
     fi
 
+    lsb_lock_acquire 15 || { rm -rf "$stage"; return 1; }
     mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR"
-    cp -f "${stage}/db.json" "$LSB_DB_FILE"
-    chmod 600 "$LSB_DB_FILE"
 
-    if [ -d "${stage}/cert" ]; then
-        cp -rf "${stage}/cert/." "$LSB_CERT_DIR/" 2>/dev/null || true
+    # Atomic copy of explicit regular files ONLY (never recursive cp of untrusted directory trees)
+    atomic_write_file "$LSB_DB_FILE" 600 < "${stage}/db.json" || {
+        rm -rf "$stage"
+        lsb_lock_release
+        log_err "写入 db.json 失败。"
+        return 1
+    }
+
+    if [ -f "${stage}/cert/self.cer" ] && [ ! -L "${stage}/cert/self.cer" ]; then
+        atomic_write_file "${LSB_CERT_DIR}/self.cer" 644 < "${stage}/cert/self.cer" || true
     fi
-    if [ -d "${stage}/geo" ]; then
-        cp -rf "${stage}/geo/." "$LSB_GEO_DIR/" 2>/dev/null || true
+    if [ -f "${stage}/cert/self.key" ] && [ ! -L "${stage}/cert/self.key" ]; then
+        atomic_write_file "${LSB_CERT_DIR}/self.key" 640 < "${stage}/cert/self.key" || true
+    fi
+    # Re-sanitize restored geo CIDR lists through strict IPv4/IPv6 CIDR filters (blocks nft -f injection!)
+    if [ -f "${stage}/geo/cn_v4.txt" ] && [ ! -L "${stage}/geo/cn_v4.txt" ]; then
+        fw_filter_valid_v4_cidrs < "${stage}/geo/cn_v4.txt" | atomic_write_file "${LSB_GEO_DIR}/cn_v4.txt" 644 || true
+    fi
+    if [ -f "${stage}/geo/cn_v6.txt" ] && [ ! -L "${stage}/geo/cn_v6.txt" ]; then
+        fw_filter_valid_v6_cidrs < "${stage}/geo/cn_v6.txt" | atomic_write_file "${LSB_GEO_DIR}/cn_v6.txt" 644 || true
     fi
     rm -rf "$stage"
 
-    # Reset kernel counter baselines (keeps all historical used_up/down_bytes intact)
+    # Run schema migration if restoring from an older v1 backup
+    db_init
+
+    # Reset kernel counter baselines (keeps historical used_up/down_bytes intact)
     db_mutate '.nodes = [.nodes[] | .last_kernel_up = 0 | .last_kernel_down = 0]' >/dev/null 2>&1 || true
 
-    # Refresh SSH ports of current host so migration never locks out SSH
+    # Refresh SSH ports of current host so cross-host migration NEVER locks out SSH
     local cur_ssh_json
     cur_ssh_json="$(printf '%s\n' $(os_detect_ssh_ports) | jq -R 'tonumber' | jq -s '.')"
     [ -n "$cur_ssh_json" ] && db_mutate --argjson sp "$cur_ssh_json" '.security.ssh_ports = $sp' >/dev/null 2>&1 || true
+
+    local old_pub
+    old_pub="$(db_get '.meta.public_host // ""')"
+    if [ -n "$old_pub" ]; then
+        log_warn "备份中设置了固定对外地址/域名: ${old_pub}（若已换机且不再使用该地址，请确认是否清除）。"
+        if confirm_yn "是否清除旧对外地址 (${old_pub}) 以改用新机器公网 IP？" "n"; then
+            db_mutate '.meta.public_host = ""' >/dev/null 2>&1 || true
+        fi
+    fi
 
     if confirm_yn "是否自动探测并更新为当前机器的新公网 IP？" "y"; then
         local v4 v6
         v4="$(os_detect_ipv4 2>/dev/null || true)"
         v6="$(os_detect_ipv6 2>/dev/null || true)"
-        db_mutate --arg v4 "$v4" --arg v6 "$v6" '.meta.ipv4 = $v4 | .meta.ipv6 = $v6' >/dev/null 2>&1 || true
-        log_info "已更新公网地址：IPv4=${v4:-无}  IPv6=${v6:-无}"
+        [ -n "$v4" ] && db_mutate --arg v4 "$v4" '.meta.ipv4 = $v4' >/dev/null 2>&1 || true
+        [ -n "$v6" ] && db_mutate --arg v6 "$v6" '.meta.ipv6 = $v6' >/dev/null 2>&1 || true
+        log_info "公网地址已更新：IPv4=${v4:-无}  IPv6=${v6:-无}"
     fi
 
     fw_probe_caps 1
     quota_evaluate_states || true
     engine_install_service >/dev/null 2>&1 || true
+    local ok_rc=0
     if engine_apply_all; then
+        quota_kill_blocked_ports
         log_ok "备份恢复完成，所有节点与防火墙规则已重新生效！"
-        return 0
     else
+        ok_rc=1
         log_warn "数据已恢复，但服务启动存在异常，请进入「查看内核状态」排查。"
-        return 1
     fi
+    lsb_lock_release
+    return "$ok_rc"
 }

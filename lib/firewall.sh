@@ -1,9 +1,9 @@
 #!/bin/sh
 # lxc-singbox - firewall.sh
-# Kernel-space traffic accounting, hard quota cutoff, rate limiting, connection/IP limits,
+# Kernel-space traffic accounting, hard quota cutoff, rate limiting, connection/IP slot limits,
 # China IP direct-connection blocking (IPv4+IPv6), and UID-scoped outbound anti-abuse.
-# Primary backend: nftables (isolated `table inet lsb`, NEVER touches other tables).
-# Fallback backend: iptables + ipset -> graceful proxy-only degradation on locked LXC.
+# Primary: nftables (atomic delete+recreate of ONLY `table inet lsb`, NEVER touches host tables).
+# Fallback: iptables + ip6tables + ipset -> graceful proxy-only mode on locked LXC.
 
 FW_BACKEND="none"
 CAP_NFT_BASE=0
@@ -15,11 +15,9 @@ CAP_NFT_DYN_SET=0
 CAP_NFT_SKUID=0
 CAP_IPT_BASE=0
 
-# Probe kernel capabilities without affecting existing host firewall rules
 fw_probe_caps() {
     local force="${1:-0}"
     if [ "$force" != "1" ] && [ -r "$LSB_CAP_CACHE" ]; then
-        # Safe key=value parser (never blindly source untrusted content)
         while IFS='=' read -r k v; do
             case "$k" in
                 FW_BACKEND)       FW_BACKEND="$v" ;;
@@ -52,7 +50,7 @@ fw_probe_caps() {
                 nft "add rule inet ${pt} inp tcp dport 65530 limit rate over 100 kbytes/second burst 64 kbytes drop" >/dev/null 2>&1 && CAP_NFT_LIMIT=1
                 nft "add rule inet ${pt} inp tcp dport 65530 ct state new ct count over 50 drop" >/dev/null 2>&1 && CAP_NFT_CT_COUNT=1
                 nft "add set inet ${pt} s1 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 1; }" >/dev/null 2>&1 \
-                    && nft "add rule inet ${pt} inp tcp dport 65530 ct state new update @s1 { ip saddr timeout 10s }" >/dev/null 2>&1 \
+                    && nft "add rule inet ${pt} inp tcp dport 65530 ct status assured update @s1 { ip saddr timeout 45s }" >/dev/null 2>&1 \
                     && nft "add rule inet ${pt} inp tcp dport 65530 ip saddr != @s1 drop" >/dev/null 2>&1 \
                     && CAP_NFT_DYN_SET=1
             fi
@@ -96,7 +94,40 @@ fw_cap_summary() {
     fi
 }
 
-# Download and validate China IPv4 + IPv6 CIDR lists from resilient mirrors
+# Strictly filter IPv4 CIDRs (strips CR, validates octets 0..255 and prefix 0..32)
+fw_filter_valid_v4_cidrs() {
+    LC_ALL=C awk '{
+        sub(/\r$/, "")
+        s = $1
+        n = split(s, p, "/")
+        if (n > 2) next
+        if (n == 2 && (p[2] !~ /^[0-9]+$/ || p[2]+0 < 0 || p[2]+0 > 32)) next
+        m = split(p[1], o, ".")
+        if (m != 4) next
+        ok = 1
+        for (i = 1; i <= 4; i++) {
+            if (o[i] !~ /^[0-9]+$/ || length(o[i]) > 3 || o[i]+0 < 0 || o[i]+0 > 255) { ok = 0; break }
+        }
+        if (ok) print s
+    }' | sort -u
+}
+
+# Strictly filter IPv6 CIDRs (strips CR, validates hex groups & prefix 0..128)
+fw_filter_valid_v6_cidrs() {
+    LC_ALL=C awk '{
+        sub(/\r$/, "")
+        s = $1
+        n = split(s, p, "/")
+        if (n != 2) next
+        if (p[2] !~ /^[0-9]+$/ || p[2]+0 < 0 || p[2]+0 > 128) next
+        addr = p[1]
+        if (addr == "" || index(addr, ":") == 0 || addr ~ /:::/ || addr ~ /[^0-9A-Fa-f:]/) next
+        tmp = addr
+        if (gsub(/::/, "::", tmp) > 1) next
+        print s
+    }' | sort -u
+}
+
 fw_update_cn_lists() {
     local v4_tmp v6_tmp v4_clean v6_clean url count
     mkdir -p "$LSB_GEO_DIR"
@@ -113,7 +144,7 @@ fw_update_cn_lists() {
     do
         log_info "正在拉取中国 IPv4 段: ${url}"
         if http_download "$url" "$v4_tmp" 15 2>/dev/null; then
-            awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { print $1 }' "$v4_tmp" | sort -u > "$v4_clean"
+            fw_filter_valid_v4_cidrs < "$v4_tmp" > "$v4_clean"
             count="$(wc -l < "$v4_clean" | tr -d ' ')"
             if is_uint "$count" && [ "$count" -ge 1000 ]; then
                 v4_ok=1
@@ -130,7 +161,7 @@ fw_update_cn_lists() {
     do
         log_info "正在拉取中国 IPv6 段: ${url}"
         if http_download "$url" "$v6_tmp" 15 2>/dev/null; then
-            awk '/^[0-9A-Fa-f:]+\/[0-9]+$/ { print $1 }' "$v6_tmp" | sort -u > "$v6_clean"
+            fw_filter_valid_v6_cidrs < "$v6_tmp" > "$v6_clean"
             count="$(wc -l < "$v6_clean" | tr -d ' ')"
             if is_uint "$count" && [ "$count" -ge 50 ]; then
                 v6_ok=1
@@ -166,14 +197,16 @@ fw_update_cn_lists() {
     return 0
 }
 
-# Helper: format CIDR file into nftables elements comma-separated list
-fw_cidr_file_to_nft() {
+# Stream CIDR file into multi-line nftables elements block (zero large shell var buffering -> 65MB LXC safe!)
+fw_stream_cidr_elements() {
     local f="$1"
     [ ! -s "$f" ] && return 0
-    awk 'NR>1{printf ", "} {printf "%s", $1} END{printf "\n"}' "$f"
+    awk 'BEGIN { printf "        elements = {\n            " }
+         NR > 1 { if ((NR - 1) % 8 == 0) printf ",\n            "; else printf ", " }
+         { printf "%s", $1 }
+         END { printf "\n        }\n" }' "$f"
 }
 
-# Determine L4 protocol(s) for each sing-box node protocol: tcp | udp | both
 fw_proto_l4() {
     case "$1" in
         vless-reality|anytls|trojan) echo "tcp" ;;
@@ -183,12 +216,12 @@ fw_proto_l4() {
     esac
 }
 
-# Read current kernel byte counters into JSON: {"n_001": {"in": 123, "out": 456}}
+# Read ONLY named counters (~500 bytes JSON, NOT the 1.2MB full table with CN CIDRs -> 65MB LXC safe!)
 fw_read_counters_json() {
     fw_probe_caps 0
     if [ "$FW_BACKEND" = "nftables" ] && [ "$CAP_NFT_COUNTER" -eq 1 ]; then
         local raw
-        raw="$(nft -j list table inet "$LSB_NFT_TABLE" 2>/dev/null)" || { echo "{}"; return 0; }
+        raw="$(nft -j list counters table inet "$LSB_NFT_TABLE" 2>/dev/null)" || { echo "{}"; return 0; }
         printf '%s' "$raw" | jq '
             reduce (.nftables[]? | select(.counter != null) | .counter) as $c ({};
                 if ($c.name | startswith("cnt_")) and ($c.name | endswith("_in")) then
@@ -204,10 +237,11 @@ fw_read_counters_json() {
     fi
 
     if [ "$FW_BACKEND" = "iptables" ] && [ "$CAP_IPT_BASE" -eq 1 ]; then
-        # Parse iptables -nvx comments /* lsb:n_001:in */
         {
             iptables -L LSB_IN -nvx 2>/dev/null || true
             iptables -L LSB_OUT -nvx 2>/dev/null || true
+            ip6tables -L LSB_IN -nvx 2>/dev/null || true
+            ip6tables -L LSB_OUT -nvx 2>/dev/null || true
         } | awk '
             /lsb:/ {
                 bytes = $2 + 0
@@ -240,35 +274,32 @@ fw_read_counters_json() {
     echo "{}"
 }
 
-# Render isolated `table inet lsb` nftables ruleset to stdout (or file via caller)
+# Render isolated `table inet lsb` nftables ruleset.
+# Uses atomic `add table + delete table + table { ... }` so named counters, quotas, and sets
+# ALWAYS reset cleanly on reload (fixes double-counting, stale whitelists, and File exists errors!).
 fw_render_nft_ruleset() {
     local cn_mode blk_smtp blk_cn_out ssh_ports wl_v4 wl_v6
     cn_mode="$(db_get '.security.cn_block_mode // "off"')"
-    blk_smtp="$(db_get '.security.block_smtp_outbound // true')"
-    blk_cn_out="$(db_get '.security.block_cn_outbound // false')"
+    blk_smtp="$(db_get 'if .security.block_smtp_outbound == null then true else .security.block_smtp_outbound end')"
+    blk_cn_out="$(db_get 'if .security.block_cn_outbound == null then false else .security.block_cn_outbound end')"
     ssh_ports="$(db_get '(.security.ssh_ports // [22]) | map(tostring) | join(", ")')"
     [ -z "$ssh_ports" ] && ssh_ports="22"
 
     wl_v4="$(db_get '[.security.whitelist_ips[]? | select(contains(":") | not)] | join(", ")')"
     wl_v6="$(db_get '[.security.whitelist_ips[]? | select(contains(":"))] | join(", ")')"
 
-    local need_cn=0
+    local need_cn=0 has_cn_v4=0 has_cn_v6=0
     if [ "$cn_mode" = "blacklist" ] || [ "$blk_cn_out" = "true" ]; then
         need_cn=1
+        [ -s "${LSB_GEO_DIR}/cn_v4.txt" ] && has_cn_v4=1
+        [ -s "${LSB_GEO_DIR}/cn_v6.txt" ] && has_cn_v6=1
     fi
 
-    local cn_v4_elems="" cn_v6_elems=""
-    if [ "$need_cn" -eq 1 ]; then
-        [ -s "${LSB_GEO_DIR}/cn_v4.txt" ] && cn_v4_elems="$(fw_cidr_file_to_nft "${LSB_GEO_DIR}/cn_v4.txt")"
-        [ -s "${LSB_GEO_DIR}/cn_v6.txt" ] && cn_v6_elems="$(fw_cidr_file_to_nft "${LSB_GEO_DIR}/cn_v6.txt")"
-    fi
-
-    # Atomic table-scoped reset (NEVER `flush ruleset`!)
+    # Atomic table-scoped recreate (NEVER `flush ruleset`! Resets counters, quotas & sets cleanly!)
     printf 'add table inet %s\n' "$LSB_NFT_TABLE"
-    printf 'flush table inet %s\n\n' "$LSB_NFT_TABLE"
+    printf 'delete table inet %s\n\n' "$LSB_NFT_TABLE"
     printf 'table inet %s {\n' "$LSB_NFT_TABLE"
 
-    # Whitelist sets
     printf '    set whitelist_v4 {\n        type ipv4_addr\n        flags interval\n        auto-merge\n'
     [ -n "$wl_v4" ] && printf '        elements = { %s }\n' "$wl_v4"
     printf '    }\n'
@@ -276,17 +307,15 @@ fw_render_nft_ruleset() {
     [ -n "$wl_v6" ] && printf '        elements = { %s }\n' "$wl_v6"
     printf '    }\n'
 
-    # CN sets (loaded only when needed)
     if [ "$need_cn" -eq 1 ]; then
         printf '    set cn_v4 {\n        type ipv4_addr\n        flags interval\n        auto-merge\n'
-        [ -n "$cn_v4_elems" ] && printf '        elements = { %s }\n' "$cn_v4_elems"
+        [ "$has_cn_v4" -eq 1 ] && fw_stream_cidr_elements "${LSB_GEO_DIR}/cn_v4.txt"
         printf '    }\n'
         printf '    set cn_v6 {\n        type ipv6_addr\n        flags interval\n        auto-merge\n'
-        [ -n "$cn_v6_elems" ] && printf '        elements = { %s }\n' "$cn_v6_elems"
+        [ "$has_cn_v6" -eq 1 ] && fw_stream_cidr_elements "${LSB_GEO_DIR}/cn_v6.txt"
         printf '    }\n'
     fi
 
-    # Emit per-node named counters, quotas, and dynamic IP tracking/limiting sets
     local node_lines
     node_lines="$(jq -r '
         .nodes[]? |
@@ -328,7 +357,6 @@ fw_render_nft_ruleset() {
                 printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
                 printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 45s; size %s; }\n' "$nid" "$mips"
             else
-                # Lightweight observation set so live TCP & UDP client IPs are always visible even when max_ips=0
                 printf '    set ips4_%s { type ipv4_addr; flags dynamic, timeout; timeout 120s; size 64; }\n' "$nid"
                 printf '    set ips6_%s { type ipv6_addr; flags dynamic, timeout; timeout 120s; size 64; }\n' "$nid"
             fi
@@ -337,8 +365,6 @@ fw_render_nft_ruleset() {
 $node_lines
 EOF
 
-    # Shared CN / Whitelist helper chains (avoids double ip saddr matches in one rule;
-    # `return` hands whitelisted packets back to `input` so counters/quotas still apply!)
     if [ "$cn_mode" = "whitelist" ]; then
         printf '\n    chain wl_check {\n'
         printf '        ip saddr @whitelist_v4 return\n'
@@ -349,12 +375,14 @@ EOF
         printf '\n    chain cn_check {\n'
         [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
         [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
-        [ -n "$cn_v4_elems" ] && printf '        ip saddr @cn_v4 drop\n'
-        [ -n "$cn_v6_elems" ] && printf '        ip6 saddr @cn_v6 drop\n'
+        [ "$has_cn_v4" -eq 1 ] && printf '        ip saddr @cn_v4 drop\n'
+        [ "$has_cn_v6" -eq 1 ] && printf '        ip6 saddr @cn_v6 drop\n'
         printf '    }\n'
     fi
 
-    # Per-node real-time IP tracking / 0ms slot-limiting helper chains (strictly isolated per node!)
+    # Per-node real-time IP tracking / 0ms slot limiting
+    # Hardened against UDP/SYN 1-packet DoS: unassured first packets get only 10s provisional slot;
+    # bidirectional verified flows (`ct status assured`) hold the 45s rolling slot!
     while IFS='	' read -r nid proto port active rem_raw bmode speed mconns mips; do
         [ -z "$nid" ] && continue
         if [ "$active" = "1" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
@@ -362,18 +390,15 @@ EOF
             if [ "$mips" -gt 0 ]; then
                 [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
                 [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
-                printf '        meta l4proto tcp ct state new update @ips4_%s { ip saddr timeout 10s }\n' "$nid"
-                printf '        meta l4proto tcp ct state established,related update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
-                printf '        meta l4proto udp update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
+                printf '        ct status assured update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
+                printf '        ct state new update @ips4_%s { ip saddr timeout 10s }\n' "$nid"
                 printf '        ip saddr != @ips4_%s drop\n' "$nid"
-                printf '        meta l4proto tcp ct state new update @ips6_%s { ip6 saddr timeout 10s }\n' "$nid"
-                printf '        meta l4proto tcp ct state established,related update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
-                printf '        meta l4proto udp update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
+                printf '        ct status assured update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
+                printf '        ct state new update @ips6_%s { ip6 saddr timeout 10s }\n' "$nid"
                 printf '        ip6 saddr != @ips6_%s drop\n' "$nid"
             else
-                # Observation-only mode (no drop): records active source IPs for live monitoring
-                printf '        update @ips4_%s { ip saddr timeout 120s }\n' "$nid"
-                printf '        update @ips6_%s { ip6 saddr timeout 120s }\n' "$nid"
+                printf '        ct status assured update @ips4_%s { ip saddr timeout 120s }\n' "$nid"
+                printf '        ct status assured update @ips6_%s { ip6 saddr timeout 120s }\n' "$nid"
             fi
             printf '    }\n'
         fi
@@ -381,7 +406,7 @@ EOF
 $node_lines
 EOF
 
-    # INPUT chain
+    # INPUT chain: ordering ensures rate-limited/over-quota dropped packets are NEVER counted/billed!
     printf '\n    chain input {\n'
     printf '        type filter hook input priority filter - 10; policy accept;\n'
     printf '        iifname "lo" accept\n'
@@ -394,40 +419,26 @@ EOF
         [ "$l4" = "both" ] && protos="tcp udp" || protos="$l4"
 
         for p4 in $protos; do
-            # Disabled / expired / over-quota -> immediate drop
             if [ "$active" = "0" ]; then
                 printf '        %s dport %s drop\n' "$p4" "$port"
                 continue
             fi
 
-            # China direct-connection blocking (scoped strictly to managed proxy ports)
             if [ "$cn_mode" = "whitelist" ]; then
                 printf '        %s dport %s jump wl_check\n' "$p4" "$port"
             elif [ "$cn_mode" = "blacklist" ]; then
                 printf '        %s dport %s jump cn_check\n' "$p4" "$port"
             fi
 
-            # Per-node IP tracking / 0ms slot limiting
             if [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
                 printf '        %s dport %s jump ipchk_%s\n' "$p4" "$port" "$nid"
             fi
 
-            # Per-port concurrent connection limit
             if [ "$CAP_NFT_CT_COUNT" -eq 1 ] && [ "$mconns" -gt 0 ]; then
                 printf '        %s dport %s ct state new ct count over %s drop\n' "$p4" "$port" "$mconns"
             fi
 
-            # Traffic byte counter (all allowed packets)
-            if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
-                printf '        %s dport %s counter name "cnt_%s_in"\n' "$p4" "$port" "$nid"
-            fi
-
-            # Hard traffic quota on input (only when billing_mode == both)
-            if [ "$CAP_NFT_QUOTA" -eq 1 ] && [ "$rem_raw" -ge 0 ] && [ "$bmode" != "out_only" ]; then
-                printf '        %s dport %s quota name "q_%s" drop\n' "$p4" "$port" "$nid"
-            fi
-
-            # Uplink rate limit (give Hysteria2 +10% headroom so its native pacing leads cleanly)
+            # 1) Rate limit BEFORE quota & counter so dropped packets are never billed
             if [ "$CAP_NFT_LIMIT" -eq 1 ] && [ "$speed" -gt 0 ]; then
                 if [ "$proto" = "hysteria2" ]; then
                     kb=$((speed * 138))
@@ -437,6 +448,16 @@ EOF
                 burst=$((kb / 2))
                 [ "$burst" -lt 64 ] && burst=64
                 printf '        %s dport %s limit rate over %s kbytes/second burst %s kbytes drop\n' "$p4" "$port" "$kb" "$burst"
+            fi
+
+            # 2) Hard traffic quota BEFORE counter so post-quota dropped packets don't inflate counters
+            if [ "$CAP_NFT_QUOTA" -eq 1 ] && [ "$rem_raw" -ge 0 ] && [ "$bmode" != "out_only" ]; then
+                printf '        %s dport %s quota name "q_%s" drop\n' "$p4" "$port" "$nid"
+            fi
+
+            # 3) Byte counter (counts ONLY accepted traffic!)
+            if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
+                printf '        %s dport %s counter name "cnt_%s_in"\n' "$p4" "$port" "$nid"
             fi
         done
     done <<EOF
@@ -449,7 +470,6 @@ EOF
     printf '        type filter hook output priority filter - 10; policy accept;\n'
     printf '        oifname "lo" accept\n'
 
-    # UID-scoped outbound anti-abuse (0 extra user-space RAM!)
     if [ "$CAP_NFT_SKUID" -eq 1 ] && id "$LSB_SVC_USER" >/dev/null 2>&1; then
         local uid_num
         uid_num="$(id -u "$LSB_SVC_USER" 2>/dev/null || true)"
@@ -458,31 +478,38 @@ EOF
                 printf '        meta skuid %s tcp dport { 25, 465, 587 } drop\n' "$uid_num"
             fi
             if [ "$blk_cn_out" = "true" ]; then
-                [ -n "$cn_v4_elems" ] && printf '        meta skuid %s ip daddr @cn_v4 drop\n' "$uid_num"
-                [ -n "$cn_v6_elems" ] && printf '        meta skuid %s ip6 daddr @cn_v6 drop\n' "$uid_num"
+                [ "$has_cn_v4" -eq 1 ] && printf '        meta skuid %s ip daddr @cn_v4 drop\n' "$uid_num"
+                [ "$has_cn_v6" -eq 1 ] && printf '        meta skuid %s ip6 daddr @cn_v6 drop\n' "$uid_num"
             fi
         fi
     fi
 
     while IFS='	' read -r nid proto port active rem_raw bmode speed mconns mips; do
         [ -z "$nid" ] && continue
+        [ "$active" = "0" ] && continue
         local l4 protos p4 kb burst
         l4="$(fw_proto_l4 "$proto")"
         [ "$l4" = "both" ] && protos="tcp udp" || protos="$l4"
 
         for p4 in $protos; do
-            [ "$active" = "0" ] && continue
-            if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
-                printf '        %s sport %s counter name "cnt_%s_out"\n' "$p4" "$port" "$nid"
-            fi
-            if [ "$CAP_NFT_QUOTA" -eq 1 ] && [ "$rem_raw" -ge 0 ]; then
-                printf '        %s sport %s quota name "q_%s" drop\n' "$p4" "$port" "$nid"
-            fi
+            # 1) Downlink rate limit (with +10% headroom for Hysteria2 native pacing)
             if [ "$CAP_NFT_LIMIT" -eq 1 ] && [ "$speed" -gt 0 ]; then
-                kb=$((speed * 125))
+                if [ "$proto" = "hysteria2" ]; then
+                    kb=$((speed * 138))
+                else
+                    kb=$((speed * 125))
+                fi
                 burst=$((kb / 2))
                 [ "$burst" -lt 64 ] && burst=64
                 printf '        %s sport %s limit rate over %s kbytes/second burst %s kbytes drop\n' "$p4" "$port" "$kb" "$burst"
+            fi
+            # 2) Hard quota
+            if [ "$CAP_NFT_QUOTA" -eq 1 ] && [ "$rem_raw" -ge 0 ]; then
+                printf '        %s sport %s quota name "q_%s" drop\n' "$p4" "$port" "$nid"
+            fi
+            # 3) Byte counter
+            if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
+                printf '        %s sport %s counter name "cnt_%s_out"\n' "$p4" "$port" "$nid"
             fi
         done
     done <<EOF
@@ -492,24 +519,52 @@ EOF
     printf '}\n'
 }
 
-# Fallback iptables applier (only when nftables is unavailable)
-fw_apply_iptables() {
-    iptables -N LSB_IN 2>/dev/null || iptables -F LSB_IN
-    iptables -N LSB_OUT 2>/dev/null || iptables -F LSB_OUT
-    iptables -C INPUT -j LSB_IN 2>/dev/null || iptables -I INPUT 1 -j LSB_IN
-    iptables -C OUTPUT -j LSB_OUT 2>/dev/null || iptables -I OUTPUT 1 -j LSB_OUT
+# Hardened iptables/ip6tables fallback (enforces whitelist mode, whitelist exemptions, IPv6, and targetless counters!)
+fw_apply_iptables_family() {
+    local ipt="$1" fam="$2" cn_mode="$3"
+    command -v "$ipt" >/dev/null 2>&1 || return 0
+    "$ipt" -L INPUT -n >/dev/null 2>&1 || return 0
 
-    local cn_mode
-    cn_mode="$(db_get '.security.cn_block_mode // "off"')"
-    if [ "$cn_mode" = "blacklist" ] && command -v ipset >/dev/null 2>&1 && [ -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
-        ipset create lsb_cn_v4_tmp hash:net maxelem 70000 2>/dev/null || ipset flush lsb_cn_v4_tmp
-        awk '{print "add lsb_cn_v4_tmp " $1}' "${LSB_GEO_DIR}/cn_v4.txt" | ipset restore -! 2>/dev/null || true
-        if ipset list lsb_cn_v4 >/dev/null 2>&1; then
-            ipset swap lsb_cn_v4_tmp lsb_cn_v4 2>/dev/null || true
-            ipset destroy lsb_cn_v4_tmp 2>/dev/null || true
+    "$ipt" -N LSB_IN 2>/dev/null || "$ipt" -F LSB_IN
+    "$ipt" -N LSB_OUT 2>/dev/null || "$ipt" -F LSB_OUT
+    "$ipt" -C INPUT -j LSB_IN 2>/dev/null || "$ipt" -I INPUT 1 -j LSB_IN
+    "$ipt" -C OUTPUT -j LSB_OUT 2>/dev/null || "$ipt" -I OUTPUT 1 -j LSB_OUT
+
+    local ipset_name=""
+    if [ "$cn_mode" = "blacklist" ] && command -v ipset >/dev/null 2>&1; then
+        local cidr_file ipset_fam
+        if [ "$fam" = "v6" ]; then
+            cidr_file="${LSB_GEO_DIR}/cn_v6.txt"
+            ipset_name="lsb_cn_v6"
+            ipset_fam="inet6"
         else
-            ipset rename lsb_cn_v4_tmp lsb_cn_v4 2>/dev/null || true
+            cidr_file="${LSB_GEO_DIR}/cn_v4.txt"
+            ipset_name="lsb_cn_v4"
+            ipset_fam="inet"
         fi
+        if [ -s "$cidr_file" ]; then
+            ipset create "${ipset_name}_tmp" hash:net family "$ipset_fam" maxelem 70000 2>/dev/null || ipset flush "${ipset_name}_tmp"
+            awk -v s="${ipset_name}_tmp" '{print "add " s " " $1}' "$cidr_file" | ipset restore -! 2>/dev/null || true
+            if ipset list "$ipset_name" >/dev/null 2>&1; then
+                ipset swap "${ipset_name}_tmp" "$ipset_name" 2>/dev/null || true
+                ipset destroy "${ipset_name}_tmp" 2>/dev/null || true
+            else
+                ipset rename "${ipset_name}_tmp" "$ipset_name" 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    # Protect SSH ports first
+    local sp
+    for sp in $(db_get '(.security.ssh_ports // [22])[]?'); do
+        "$ipt" -A LSB_IN -p tcp --dport "$sp" -j RETURN 2>/dev/null || true
+    done
+
+    local wl_ips
+    if [ "$fam" = "v6" ]; then
+        wl_ips="$(db_get '.security.whitelist_ips[]? | select(contains(":"))')"
+    else
+        wl_ips="$(db_get '.security.whitelist_ips[]? | select(contains(":") | not)')"
     fi
 
     local node_lines nid proto port active
@@ -522,31 +577,54 @@ fw_apply_iptables() {
 
     while IFS='	' read -r nid proto port active; do
         [ -z "$nid" ] && continue
-        local l4 protos p4
+        local l4 protos p4 wip
         l4="$(fw_proto_l4 "$proto")"
         [ "$l4" = "both" ] && protos="tcp udp" || protos="$l4"
         for p4 in $protos; do
             if [ "$active" = "0" ]; then
-                iptables -A LSB_IN -p "$p4" --dport "$port" -j DROP
+                "$ipt" -A LSB_IN -p "$p4" --dport "$port" -j DROP
                 continue
             fi
-            if [ "$cn_mode" = "blacklist" ] && command -v ipset >/dev/null 2>&1 && ipset list lsb_cn_v4 >/dev/null 2>&1; then
-                iptables -A LSB_IN -p "$p4" --dport "$port" -m set --match-set lsb_cn_v4 src -j DROP
+            if [ "$cn_mode" = "whitelist" ]; then
+                for wip in $wl_ips; do
+                    "$ipt" -A LSB_IN -p "$p4" --dport "$port" -s "$wip" -m comment --comment "lsb:${nid}:in" -j RETURN 2>/dev/null \
+                        || "$ipt" -A LSB_IN -p "$p4" --dport "$port" -s "$wip" -j RETURN 2>/dev/null || true
+                done
+                "$ipt" -A LSB_IN -p "$p4" --dport "$port" -j DROP
+            else
+                if [ "$cn_mode" = "blacklist" ] && [ -n "$ipset_name" ] && ipset list "$ipset_name" >/dev/null 2>&1; then
+                    for wip in $wl_ips; do
+                        "$ipt" -A LSB_IN -p "$p4" --dport "$port" -s "$wip" -m comment --comment "lsb:${nid}:in" -j RETURN 2>/dev/null || true
+                    done
+                    "$ipt" -A LSB_IN -p "$p4" --dport "$port" -m set --match-set "$ipset_name" src -j DROP
+                fi
+                # Targetless counting rule (does NOT bypass host UFW/fail2ban rules!)
+                "$ipt" -A LSB_IN -p "$p4" --dport "$port" -m comment --comment "lsb:${nid}:in" 2>/dev/null || true
             fi
-            iptables -A LSB_IN -p "$p4" --dport "$port" -m comment --comment "lsb:${nid}:in" -j ACCEPT 2>/dev/null || true
-            iptables -A LSB_OUT -p "$p4" --sport "$port" -m comment --comment "lsb:${nid}:out" -j ACCEPT 2>/dev/null || true
+            "$ipt" -A LSB_OUT -p "$p4" --sport "$port" -m comment --comment "lsb:${nid}:out" 2>/dev/null || true
         done
     done <<EOF
 $node_lines
 EOF
 }
 
-# Sync counters to db BEFORE reloading table, then atomically apply new ruleset
+fw_apply_iptables() {
+    local cn_mode
+    cn_mode="$(db_get '.security.cn_block_mode // "off"')"
+    if [ "$cn_mode" = "blacklist" ] && ! command -v ipset >/dev/null 2>&1; then
+        log_warn "iptables 降级模式下未安装 ipset，中国 IP 黑名单暂无法生效（建议安装 nftables）。"
+    fi
+    fw_apply_iptables_family iptables v4 "$cn_mode"
+    fw_apply_iptables_family ip6tables v6 "$cn_mode"
+}
+
 fw_apply() {
     fw_probe_caps 0
     [ "$FW_BACKEND" = "none" ] && return 0
 
-    # Preserve accumulated traffic before table flush resets kernel counters
+    lsb_lock_acquire 10 || return 1
+
+    # Sync existing kernel counters into db.json BEFORE recreating table
     if command -v quota_sync_counters >/dev/null 2>&1; then
         quota_sync_counters >/dev/null 2>&1 || true
     fi
@@ -554,13 +632,14 @@ fw_apply() {
     if [ "$FW_BACKEND" = "nftables" ]; then
         mkdir -p "$LSB_NFT_DIR"
         local tmp_nft
-        tmp_nft="$(mktemp "${LSB_NFT_DIR}/.rules.XXXXXX")" || return 1
+        tmp_nft="$(mktemp "${LSB_NFT_DIR}/.rules.XXXXXX")" || { lsb_lock_release; return 1; }
         fw_render_nft_ruleset > "$tmp_nft"
 
         if ! nft --check -f "$tmp_nft" >/dev/null 2>&1; then
             log_err "nftables 规则预检失败，已保持原有规则不变。"
             nft --check -f "$tmp_nft" >&2 || true
             rm -f "$tmp_nft"
+            lsb_lock_release
             return 1
         fi
 
@@ -568,27 +647,28 @@ fw_apply() {
         mv -f "$tmp_nft" "${LSB_NFT_DIR}/ruleset.nft"
         if ! nft -f "${LSB_NFT_DIR}/ruleset.nft"; then
             log_err "加载 nftables 规则失败。"
+            lsb_lock_release
             return 1
         fi
     elif [ "$FW_BACKEND" = "iptables" ]; then
         fw_apply_iptables
     fi
 
-    # Since kernel counters were just recreated at 0, reset last_kernel_* baselines
+    # Table was cleanly recreated (all counters reset to 0) -> zero baselines
     if [ -f "$LSB_DB_FILE" ]; then
         db_mutate '.nodes = [.nodes[] | .last_kernel_up = 0 | .last_kernel_down = 0]' >/dev/null 2>&1 || true
     fi
+    lsb_lock_release
     return 0
 }
 
-# List distinct online source IPs for a given node (nftables dynamic sets + live ss + /proc/net/tcp* fallback)
+# List distinct online source IPs (nftables dynamic sets + ss $4 + /proc/net/tcp & tcp6 fallback)
 fw_list_node_online_ips() {
     local nid="$1"
-    local port="$2"
+    local port="${2:-}"
     fw_probe_caps 0
 
     {
-        # 1. Kernel nftables dynamic IP sets (works for BOTH TCP and UDP protocols!)
         if [ "$FW_BACKEND" = "nftables" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
             local sname raw_j
             for sname in "ips4_${nid}" "ips6_${nid}"; do
@@ -604,7 +684,6 @@ fw_list_node_online_ips() {
             done
         fi
 
-        # 2. Live established TCP sockets via ss (NOTE: `state established` omits State col -> Peer is $4!)
         if command -v ss >/dev/null 2>&1 && [ -n "$port" ]; then
             ss -Hnt state established "( sport = :${port} )" 2>/dev/null \
                 | awk '{
@@ -615,7 +694,6 @@ fw_list_node_online_ips() {
                     if (peer != "" && peer != "127.0.0.1" && peer != "::1") print peer
                 }' 2>/dev/null || true
         elif [ -n "$port" ]; then
-            # 3. Pure /proc/net/tcp & tcp6 fallback when ss is not installed (bare Alpine)
             local hex_port
             hex_port="$(printf '%04X' "$port")"
             if [ -r /proc/net/tcp ]; then
@@ -642,24 +720,47 @@ fw_list_node_online_ips() {
                     }
                 }' /proc/net/tcp 2>/dev/null || true
             fi
+            # Also decode /proc/net/tcp6 (dual-stack "::" sockets record IPv4-mapped peers here!)
+            if [ -r /proc/net/tcp6 ]; then
+                awk -v hp="$hex_port" '
+                function h2d(s,   i, n, c, d) {
+                    n = 0; s = toupper(s)
+                    for (i = 1; i <= length(s); i++) {
+                        c = substr(s, i, 1)
+                        d = index("0123456789ABCDEF", c) - 1
+                        if (d < 0) d = 0
+                        n = n * 16 + d
+                    }
+                    return n
+                }
+                NR>1 && $4=="01" {
+                    split($2, l, ":")
+                    if (toupper(l[2]) == hp) {
+                        split($3, r, ":")
+                        h = toupper(r[1])
+                        if (substr(h, 1, 24) == "0000000000000000FFFF0000") {
+                            ip = sprintf("%d.%d.%d.%d",
+                                h2d(substr(h,31,2)), h2d(substr(h,29,2)),
+                                h2d(substr(h,27,2)), h2d(substr(h,25,2)))
+                            if (ip != "127.0.0.1" && ip != "0.0.0.0") print ip
+                        } else if (h != "00000000000000000000000001000000") {
+                            # Decode 4 little-endian 32-bit words into standard IPv6 hex groups
+                            out = ""
+                            for (w = 0; w < 4; w++) {
+                                seg = substr(h, w*8 + 1, 8)
+                                g1 = substr(seg, 7, 2) substr(seg, 5, 2)
+                                g2 = substr(seg, 3, 2) substr(seg, 1, 2)
+                                out = out (w > 0 ? ":" : "") tolower(g1) ":" tolower(g2)
+                            }
+                            print out
+                        }
+                    }
+                }' /proc/net/tcp6 2>/dev/null || true
+            fi
         fi
     } | awk 'NF' | sort -u
 }
 
-# Temporarily ban an offending excess IP on a node port (auto-expires in 5m)
-fw_temp_ban_node_ip() {
-    local nid="$1"
-    local ip="$2"
-    fw_probe_caps 0
-    [ "$FW_BACKEND" != "nftables" ] || [ "$CAP_NFT_DYN_SET" -ne 1 ] && return 0
-
-    case "$ip" in
-        *:*) nft "add element inet ${LSB_NFT_TABLE} ban6_${nid} { ${ip} timeout 5m }" 2>/dev/null || true ;;
-        *)   nft "add element inet ${LSB_NFT_TABLE} ban4_${nid} { ${ip} timeout 5m }" 2>/dev/null || true ;;
-    esac
-}
-
-# Terminate active conntrack entries for a port (when expiring/disabling/deleting)
 fw_kill_port_conns() {
     local port="$1"
     if command -v conntrack >/dev/null 2>&1; then
@@ -668,22 +769,26 @@ fw_kill_port_conns() {
     fi
 }
 
-# Completely remove ONLY lxc-singbox firewall artifacts (leaves host rules intact)
 fw_teardown() {
     if command -v nft >/dev/null 2>&1; then
         nft "delete table inet ${LSB_NFT_TABLE}" >/dev/null 2>&1 || true
     fi
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -D INPUT -j LSB_IN 2>/dev/null || true
-        iptables -D OUTPUT -j LSB_OUT 2>/dev/null || true
-        iptables -F LSB_IN 2>/dev/null || true
-        iptables -X LSB_IN 2>/dev/null || true
-        iptables -F LSB_OUT 2>/dev/null || true
-        iptables -X LSB_OUT 2>/dev/null || true
-    fi
+    local ipt
+    for ipt in iptables ip6tables; do
+        if command -v "$ipt" >/dev/null 2>&1; then
+            "$ipt" -D INPUT -j LSB_IN 2>/dev/null || true
+            "$ipt" -D OUTPUT -j LSB_OUT 2>/dev/null || true
+            "$ipt" -F LSB_IN 2>/dev/null || true
+            "$ipt" -X LSB_IN 2>/dev/null || true
+            "$ipt" -F LSB_OUT 2>/dev/null || true
+            "$ipt" -X LSB_OUT 2>/dev/null || true
+        fi
+    done
     if command -v ipset >/dev/null 2>&1; then
         ipset destroy lsb_cn_v4 >/dev/null 2>&1 || true
         ipset destroy lsb_cn_v4_tmp >/dev/null 2>&1 || true
+        ipset destroy lsb_cn_v6 >/dev/null 2>&1 || true
+        ipset destroy lsb_cn_v6_tmp >/dev/null 2>&1 || true
     fi
     rm -f "${LSB_NFT_DIR}/ruleset.nft" "$LSB_CAP_CACHE"
 }
