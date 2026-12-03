@@ -3,7 +3,7 @@
 # Global constants, UI formatting, safe UTF-8 alignment, strict validators, and re-entrant locking.
 # Strictly POSIX sh compatible (Debian dash+mawk & Alpine BusyBox ash+awk).
 
-LSB_VERSION="1.5.0"
+LSB_VERSION="1.5.1"
 LSB_REPO="${LSB_REPO:-bingobango0503/lxc-singbox}"
 LSB_BRANCH="${LSB_BRANCH:-main}"
 LSB_RAW_BASE="${LSB_RAW_BASE:-https://raw.githubusercontent.com/${LSB_REPO}/${LSB_BRANCH}}"

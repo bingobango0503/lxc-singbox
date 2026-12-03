@@ -318,6 +318,11 @@ menu_security() {
         printf '\n%s=== 3. 纯落地防直连与安全防护 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '当前入站模式 : %s   (白名单数量: %s, SSH 放行端口: %s)\n' "$cn_mode" "$wl_cnt" "$ssh_ports"
         printf '防火墙后端   : %s\n' "$(fw_cap_summary)"
+        if [ "$cn_mode" = "blacklist" ]; then
+            printf '实时拦截统计 : CN黑名单已拦截 %s 包\n' "$(fw_get_counter_packets cnt_cn_drop 2>/dev/null || echo 0)"
+        elif [ "$cn_mode" = "whitelist" ]; then
+            printf '实时拦截统计 : 非白名单已拦截 %s 包\n' "$(fw_get_counter_packets cnt_wl_drop 2>/dev/null || echo 0)"
+        fi
         printf '出站防滥用   : 禁内网SSRF=%s | 禁SMTP发信=%s | 禁回国出站=%s\n' "$blk_priv" "$blk_smtp" "$blk_cn_out"
         hr
         printf '  1) 开启「屏蔽中国 IP 直连」（黑名单模式，纯落地推荐）\n'

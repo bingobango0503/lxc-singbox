@@ -274,6 +274,20 @@ fw_read_counters_json() {
     echo "{}"
 }
 
+# Read single named nftables counter packet count (for CN/whitelist/max_ips drop diagnostics; ~120B JSON)
+fw_get_counter_packets() {
+    local cname="$1"
+    fw_probe_caps 0
+    if [ "$FW_BACKEND" = "nftables" ] && [ "$CAP_NFT_COUNTER" -eq 1 ]; then
+        nft -j list counter table inet "$LSB_NFT_TABLE" "$cname" 2>/dev/null \
+            | jq -r '.nftables[]? | select(.counter != null) | .counter.packets // 0' 2>/dev/null \
+            | head -n 1 \
+            | awk '{ print ($1 ~ /^[0-9]+$/ ? $1 : 0) }'
+        return 0
+    fi
+    echo "0"
+}
+
 # Render isolated `table inet lsb` nftables ruleset.
 # Uses atomic `add table + delete table + table { ... }` so named counters, quotas, and sets
 # ALWAYS reset cleanly on reload (fixes double-counting, stale whitelists, and File exists errors!).
@@ -338,12 +352,20 @@ fw_render_nft_ruleset() {
         ] | join("\t")
     ' "$LSB_DB_FILE")"
 
+    if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
+        [ "$cn_mode" = "blacklist" ] && printf '    counter cnt_cn_drop {}\n'
+        [ "$cn_mode" = "whitelist" ] && printf '    counter cnt_wl_drop {}\n'
+    fi
+
     local nid proto port active rem_raw bmode speed mconns mips
     while IFS='	' read -r nid proto port active rem_raw bmode speed mconns mips; do
         [ -z "$nid" ] && continue
         if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
             printf '    counter cnt_%s_in {}\n' "$nid"
             printf '    counter cnt_%s_out {}\n' "$nid"
+            if [ "$active" = "1" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ] && [ "$mips" -gt 0 ]; then
+                printf '    counter cnt_%s_ipdrop {}\n' "$nid"
+            fi
         fi
         if [ "$CAP_NFT_QUOTA" -eq 1 ]; then
             if [ "$active" = "0" ]; then
@@ -365,40 +387,49 @@ fw_render_nft_ruleset() {
 $node_lines
 EOF
 
+    local cn_drop_act="drop" wl_drop_act="drop"
+    if [ "$CAP_NFT_COUNTER" -eq 1 ]; then
+        cn_drop_act='counter name "cnt_cn_drop" drop'
+        wl_drop_act='counter name "cnt_wl_drop" drop'
+    fi
+
     if [ "$cn_mode" = "whitelist" ]; then
         printf '\n    chain wl_check {\n'
         printf '        ip saddr @whitelist_v4 return\n'
         printf '        ip6 saddr @whitelist_v6 return\n'
-        printf '        drop\n'
+        printf '        %s\n' "$wl_drop_act"
         printf '    }\n'
     elif [ "$cn_mode" = "blacklist" ]; then
         printf '\n    chain cn_check {\n'
         [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
         [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
-        [ "$has_cn_v4" -eq 1 ] && printf '        ip saddr @cn_v4 drop\n'
-        [ "$has_cn_v6" -eq 1 ] && printf '        ip6 saddr @cn_v6 drop\n'
+        [ "$has_cn_v4" -eq 1 ] && printf '        ip saddr @cn_v4 %s\n' "$cn_drop_act"
+        [ "$has_cn_v6" -eq 1 ] && printf '        ip6 saddr @cn_v6 %s\n' "$cn_drop_act"
         printf '    }\n'
     fi
 
-    # Per-node real-time IP tracking / 0ms slot limiting
-    # Hardened against UDP/SYN 1-packet DoS: unassured first packets get only 10s provisional slot;
-    # bidirectional verified flows (`ct status assured`) hold the 45s rolling slot!
+    # Per-node real-time IP tracking / 0ms slot limiting on OUTPUT payload packets (meta length > 128).
+    # Why OUTPUT + meta length > 128?
+    # Bare TCP handshakes/teardowns (SYN-ACK 60B, FIN/RST 52B) from port scanners or tcp.ping.pe NEVER exceed 128B,
+    # and unauthenticated SS-2022/SOCKS5/QUIC probes receive 0B application payload — so scanners can NEVER hijack
+    # max_ips slots or pollute online IP lists! Only real authenticated proxy traffic (>128B reply) claims a slot,
+    # and any (max_ips+1)-th shared user has all response data dropped immediately BEFORE quota/billing counters!
     while IFS='	' read -r nid proto port active rem_raw bmode speed mconns mips; do
         [ -z "$nid" ] && continue
         if [ "$active" = "1" ] && [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
-            printf '\n    chain ipchk_%s {\n' "$nid"
+            printf '\n    chain ipchk_out_%s {\n' "$nid"
             if [ "$mips" -gt 0 ]; then
-                [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
-                [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
-                printf '        ct status assured update @ips4_%s { ip saddr timeout 45s }\n' "$nid"
-                printf '        ct state new update @ips4_%s { ip saddr timeout 10s }\n' "$nid"
-                printf '        ip saddr != @ips4_%s drop\n' "$nid"
-                printf '        ct status assured update @ips6_%s { ip6 saddr timeout 45s }\n' "$nid"
-                printf '        ct state new update @ips6_%s { ip6 saddr timeout 10s }\n' "$nid"
-                printf '        ip6 saddr != @ips6_%s drop\n' "$nid"
+                local ip_drop_act="drop"
+                [ "$CAP_NFT_COUNTER" -eq 1 ] && ip_drop_act="counter name \"cnt_${nid}_ipdrop\" drop"
+                [ -n "$wl_v4" ] && printf '        ip daddr @whitelist_v4 return\n'
+                [ -n "$wl_v6" ] && printf '        ip6 daddr @whitelist_v6 return\n'
+                printf '        meta length > 128 update @ips4_%s { ip daddr timeout 45s }\n' "$nid"
+                printf '        meta length > 128 ip daddr != @ips4_%s %s\n' "$nid" "$ip_drop_act"
+                printf '        meta length > 128 update @ips6_%s { ip6 daddr timeout 45s }\n' "$nid"
+                printf '        meta length > 128 ip6 daddr != @ips6_%s %s\n' "$nid" "$ip_drop_act"
             else
-                printf '        ct status assured update @ips4_%s { ip saddr timeout 120s }\n' "$nid"
-                printf '        ct status assured update @ips6_%s { ip6 saddr timeout 120s }\n' "$nid"
+                printf '        meta length > 128 update @ips4_%s { ip daddr timeout 120s }\n' "$nid"
+                printf '        meta length > 128 update @ips6_%s { ip6 daddr timeout 120s }\n' "$nid"
             fi
             printf '    }\n'
         fi
@@ -428,10 +459,6 @@ EOF
                 printf '        %s dport %s jump wl_check\n' "$p4" "$port"
             elif [ "$cn_mode" = "blacklist" ]; then
                 printf '        %s dport %s jump cn_check\n' "$p4" "$port"
-            fi
-
-            if [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
-                printf '        %s dport %s jump ipchk_%s\n' "$p4" "$port" "$nid"
             fi
 
             if [ "$CAP_NFT_CT_COUNT" -eq 1 ] && [ "$mconns" -gt 0 ]; then
@@ -492,6 +519,10 @@ EOF
         [ "$l4" = "both" ] && protos="tcp udp" || protos="$l4"
 
         for p4 in $protos; do
+            # 0) Authenticated-payload IP limit BEFORE limit/quota/counter (immune to port scanners & tcp.ping.pe!)
+            if [ "$CAP_NFT_DYN_SET" -eq 1 ]; then
+                printf '        %s sport %s jump ipchk_out_%s\n' "$p4" "$port" "$nid"
+            fi
             # 1) Downlink rate limit (with +10% headroom for Hysteria2 native pacing)
             if [ "$CAP_NFT_LIMIT" -eq 1 ] && [ "$speed" -gt 0 ]; then
                 if [ "$proto" = "hysteria2" ]; then

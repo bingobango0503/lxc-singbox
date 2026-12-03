@@ -307,8 +307,8 @@ assert_contains "$nft_out" "delete table inet lsb" "nftables atomically recreate
 assert_contains "$nft_out" "tcp dport { 22, 2222 } accept" "nftables protects SSH ports before proxy rules"
 assert_contains "$nft_out" "chain cn_check {" "nftables emits isolated cn_check chain (avoids duplicate ip saddr)"
 assert_contains "$nft_out" "ip saddr @whitelist_v4 return" "cn_check honors IPv4 whitelist cleanly via return"
-assert_contains "$nft_out" "ip saddr @cn_v4 drop" "cn_check blocks CN IPv4"
-assert_contains "$nft_out" "ip6 saddr @cn_v6 drop" "cn_check blocks CN IPv6"
+assert_contains "$nft_out" 'ip saddr @cn_v4 counter name "cnt_cn_drop" drop' "cn_check counts and blocks CN IPv4"
+assert_contains "$nft_out" 'ip6 saddr @cn_v6 counter name "cnt_cn_drop" drop' "cn_check counts and blocks CN IPv6"
 assert_contains "$nft_out" "tcp dport 30001 jump cn_check" "proxy port jumps to cn_check"
 assert_contains "$nft_out" "counter name \"cnt_n01_in\"" "nftables emits per-node input counter"
 assert_contains "$nft_out" "quota name \"q_n01\" drop" "nftables emits per-node hard quota"
@@ -316,17 +316,20 @@ assert_contains "$nft_out" "limit rate over 6250 kbytes/second" "nftables emits 
 assert_contains "$nft_out" "limit rate over 6900 kbytes/second" "nftables gives Hysteria2 +10% headroom (6900 KB/s)"
 assert_contains "$nft_out" "ct state new ct count over 100 drop" "nftables emits concurrent connection limit"
 assert_contains "$nft_out" "set ips4_n01 { type ipv4_addr; flags dynamic, timeout; timeout 45s; size 3; }" "nftables sizes dynamic IP slot set to exact max_ips"
-assert_contains "$nft_out" "chain ipchk_n01 {" "nftables emits dedicated per-node ipchk chain"
-assert_contains "$nft_out" "ct state new update @ips4_n01 { ip saddr timeout 10s }" "nftables emits 10s anti-scanner provisional slot update"
-assert_contains "$nft_out" "ct status assured update @ips4_n01 { ip saddr timeout 45s }" "nftables uses ct status assured for 45s rolling slot refresh (blocks half-open scan bypass)"
-assert_contains "$nft_out" "ip saddr != @ips4_n01 drop" "nftables drops extra IPs immediately at 0ms when set is full"
+assert_contains "$nft_out" "chain ipchk_out_n01 {" "nftables emits output-side per-node ipchk_out chain (scanner/ping.pe immune)"
+assert_contains "$nft_out" "meta length > 128 update @ips4_n01 { ip daddr timeout 45s }" "nftables only registers IPs after authenticated >128B proxy response"
+assert_contains "$nft_out" 'meta length > 128 ip daddr != @ips4_n01 counter name "cnt_n01_ipdrop" drop' "nftables drops extra IPs on output with drop counter"
+assert_contains "$nft_out" "tcp sport 30001 jump ipchk_out_n01" "output chain jumps to ipchk_out_n01 before billing"
+assert_not_contains "$nft_out" "tcp dport 30001 jump ipchk" "input chain does NOT run ipchk on unauthenticated handshakes"
 assert_contains "$nft_out" "set ips4_n08 { type ipv4_addr; flags dynamic, timeout; timeout 120s; size 64; }" "max_ips=0 node still gets observation-only IP tracking set"
-assert_contains "$nft_out" "update @ips4_n08 { ip saddr timeout 120s }" "max_ips=0 node tracks active client IPs without dropping"
+assert_contains "$nft_out" "meta length > 128 update @ips4_n08 { ip daddr timeout 120s }" "max_ips=0 node tracks only authenticated >128B active client IPs"
 assert_contains "$nft_out" "quota q_n07 { over 0 bytes }" "disabled node gets over 0 bytes hard block"
 
-# Regression H5: Verify limit -> quota -> counter rule order in input chain (dropped packets never billed)
+# Regression H5: Verify limit -> quota -> counter order in input AND ipchk_out -> limit -> quota -> counter in output
 n01_in_order="$(printf '%s\n' "$nft_out" | awk '/tcp dport 30001 / && /limit rate|quota name|counter name/ { if (/limit rate/) print "L"; else if (/quota name/) print "Q"; else if (/counter name/) print "C" }' | tr -d '\n')"
-assert_eq "$n01_in_order" "LQC" "nftables enforces limit -> quota -> counter order (no billing dropped packets)"
+assert_eq "$n01_in_order" "LQC" "nftables enforces limit -> quota -> counter order in input (no billing dropped packets)"
+n01_out_order="$(printf '%s\n' "$nft_out" | awk '/tcp sport 30001 / && /jump ipchk_out_|limit rate|quota name|counter name/ { if (/jump ipchk_out_/) print "I"; else if (/limit rate/) print "L"; else if (/quota name/) print "Q"; else if (/counter name/) print "C" }' | tr -d '\n')"
+assert_eq "$n01_out_order" "ILQC" "nftables enforces ipchk_out -> limit -> quota -> counter order in output"
 
 # Clean up temporary n08 before quota stats check
 db_mutate '.nodes = [.nodes[] | select(.id != "n08")]'

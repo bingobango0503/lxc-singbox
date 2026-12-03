@@ -153,8 +153,8 @@ un_prompt_max_ips() {
     local cur="${1:-0}"
     local in_val="" norm=""
     printf '\n%s[说明] 同时在线独立 IP 数（仅针对「当前这一条节点」独立生效，绝不影响机主或其他租户的节点！）%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s       原理：在内核实时限制同一时刻最多几个不同公网 IP 连接此节点端口，超出的第 N+1 个 IP 秒级丢包拦截；%s\n' "$C_CYAN" "$C_RESET"
-    printf '%s             原设备断开或切 WiFi/5G 后约 45 秒自动释放名额。填 1=防多人共用，填 0=不限制。%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s       原理：仅统计通过认证并产生真实代理回包 (>128B) 的客户端 IP，完全免疫全网端口扫描与 ping.pe 测速占位；%s\n' "$C_CYAN" "$C_RESET"
+    printf '%s             超出名额的第 N+1 个 IP 立即拦截回包；断开约 45 秒释放。注意：如用多出口中转/机场链式代理请放宽或填 0。%s\n' "$C_CYAN" "$C_RESET"
     while true; do
         prompt_input in_val "当前节点最多允许同时在线的独立 IP 数（0=不限制）" "$cur" || return 1
         norm="$(norm_uint "$in_val" 2>/dev/null || true)"
@@ -782,12 +782,16 @@ node_manage_single() {
                 ;;
             11)
                 printf '\n%s--- 节点 %s (端口 %s) 当前实时活跃来源 IP ---%s\n' "$C_CYAN" "$nid" "$lport" "$C_RESET"
-                local ips
+                local ips ip_drops
                 ips="$(fw_list_node_online_ips "$nid" "$lport")"
                 if [ -z "$ips" ]; then
-                    printf '  (当前无检测到活跃连接 IP — 请确认客户端正在产生实际网络访问流量)\n'
+                    printf '  (当前无检测到活跃连接 IP — 仅统计通过认证产生实际流量的真实客户端)\n'
                 else
                     printf '%s\n' "$ips" | awk '{ printf "  • %s\n", $1 }'
+                fi
+                if [ "${mip:-0}" -gt 0 ]; then
+                    ip_drops="$(fw_get_counter_packets "cnt_${nid}_ipdrop" 2>/dev/null || echo 0)"
+                    printf '%s  [统计] 最大IP数上限: %s | 累计超IP拦截包数: %s%s\n' "$C_CYAN" "$mip" "$ip_drops" "$C_RESET"
                 fi
                 press_any_key
                 ;;
