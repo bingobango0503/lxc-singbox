@@ -64,6 +64,7 @@ export LSB_ETC_DIR="${TEST_ROOT}/etc"
 export LSB_LIB_DIR="${REPO_DIR}/lib"
 export LSB_BIN_PATH="${REPO_DIR}/bin/lsb"
 export LSB_LOG_DIR="${TEST_ROOT}/log"
+export LSB_ACCESS_LOG_DIR="${TEST_ROOT}/project/logs"
 export LSB_RUN_DIR="${TEST_ROOT}/run"
 
 # Allow passing external test sing-box binary via TEST_SINGBOX_BIN
@@ -77,6 +78,7 @@ export LSB_RUN_DIR="${TEST_ROOT}/run"
 . "${REPO_DIR}/lib/quota.sh"
 . "${REPO_DIR}/lib/backup.sh"
 . "${REPO_DIR}/lib/user_node.sh"
+. "${REPO_DIR}/lib/menu.sh"
 
 # Never install a real service, create OS users or probe the host firewall during tests.
 engine_install_service() { return 0; }
@@ -291,6 +293,7 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     un_print_host_quota_hint >/dev/null && ok "un_print_host_quota_hint renders cleanly" || fail "un_print_host_quota_hint error"
 
     . "${REPO_DIR}/tests/access_tests.sh"
+    . "${REPO_DIR}/tests/log_tests.sh"
 else
     fail "TEST_SINGBOX_BIN not provided/executable; skipping live sing-box check"
 fi

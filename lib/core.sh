@@ -3,7 +3,7 @@
 # Global constants, UI formatting, safe UTF-8 alignment, strict validators, and re-entrant locking.
 # Strictly POSIX sh compatible (Debian dash+mawk & Alpine BusyBox ash+awk).
 
-LSB_VERSION="1.6.0"
+LSB_VERSION="1.7.0"
 LSB_REPO="${LSB_REPO:-bingobango0503/lxc-singbox}"
 LSB_BRANCH="${LSB_BRANCH:-main}"
 LSB_RAW_BASE="${LSB_RAW_BASE:-https://raw.githubusercontent.com/${LSB_REPO}/${LSB_BRANCH}}"
@@ -25,6 +25,14 @@ LSB_PKG_LOG="${LSB_ETC_DIR}/.installed_pkgs"
 LSB_CAP_CACHE="${LSB_ETC_DIR}/.fw_caps"
 LSB_SINGBOX_BIN="${LSB_LIB_DIR}/sing-box"
 LSB_SINGBOX_LOG="${LSB_LOG_DIR}/sing-box.log"
+# In a checkout lib/ sits one level below the project root. Installed scripts live
+# directly in the project directory. Cron must never depend on the caller's cwd.
+LSB_PROJECT_DIR="${LSB_LIB_DIR}"
+if [ "${LSB_LIB_DIR##*/}" = lib ] && [ -f "${LSB_LIB_DIR%/lib}/bin/lsb" ]; then
+    LSB_PROJECT_DIR="${LSB_LIB_DIR%/lib}"
+fi
+LSB_ACCESS_LOG_DIR="${LSB_ACCESS_LOG_DIR:-${LSB_PROJECT_DIR}/logs}"
+LSB_ACCESS_CURSOR="${LSB_ETC_DIR}/.access-cursor"
 LSB_LOCK_DIR="${LSB_RUN_DIR}/lock"
 LSB_SVC_NAME="lxc-singbox"
 LSB_SVC_USER="lsb"

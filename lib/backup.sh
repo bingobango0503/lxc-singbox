@@ -103,6 +103,17 @@ backup_restore() {
     lsb_lock_acquire 15 || { rm -rf "$stage"; return 1; }
     mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR"
 
+    # Access history belongs to this machine. Never import earlier traffic from
+    # the destination host when a restored database enables daily logging.
+    if jq -e '.meta.access_log_enabled == true' "${stage}/db.json" >/dev/null; then
+        if ! engine_access_dir || ! engine_access_mark; then
+            rm -rf "$stage"
+            lsb_lock_release
+            log_err "无法初始化本机访问记录目录，已中止恢复。"
+            return 1
+        fi
+    fi
+
     if [ "$restore_rules" -eq 1 ]; then
         local kind
         for kind in geosite geoip; do

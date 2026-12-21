@@ -245,7 +245,7 @@ engine_render_config() {
         --arg log_file "$LSB_SINGBOX_LOG" \
         --arg geo "$LSB_GEO_DIR" \
         '
-        (.meta.log_level // "error") as $lvl |
+        (if .meta.access_log_enabled == true then "info" else .meta.log_level // "error" end) as $lvl |
         (.meta.outbound_strategy // "auto") as $ost |
         (if .security.block_private_ssrf == null then true else .security.block_private_ssrf end) as $blk_priv |
 
@@ -727,7 +727,7 @@ engine_show_status() {
 
     printf '\n%s--- 最近日志 (最多 15 行) ---%s\n' "$C_CYAN" "$C_RESET"
     if [ -s "$LSB_SINGBOX_LOG" ] && [ ! -L "$LSB_SINGBOX_LOG" ]; then
-        tail -n 15 "$LSB_SINGBOX_LOG"
+        tail -n 15 "$LSB_SINGBOX_LOG" | awk '/password=|authentication failed/ {print "[认证失败，已隐藏详情]"; next} {print}'
     elif [ "$LSB_INIT" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
         journalctl -u "$LSB_SVC_NAME" -n 15 --no-pager 2>/dev/null || printf '  (无日志)\n'
     else
@@ -735,18 +735,230 @@ engine_show_status() {
     fi
 }
 
+# The existing maintenance job reads sing-box's append-only log. Only the admin
+# process can write archives. No access history is included in db.json or backups.
+engine_access_dir() {
+    [ ! -L "$LSB_ACCESS_LOG_DIR" ] || return 1
+    (umask 077; mkdir -p "$LSB_ACCESS_LOG_DIR") || return 1
+    [ "$(stat -c %u "$LSB_ACCESS_LOG_DIR")" = "$(id -u)" ] || return 1
+    chmod 700 "$LSB_ACCESS_LOG_DIR"
+}
+
+engine_access_file_safe() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c '%u:%h' "$1")" = "$(id -u):1" ]
+}
+
+# A short fingerprint detects copy-truncate even if the file grew back past
+# the old cursor. The cursor itself contains no log text.
+engine_access_fingerprint() {
+    local offset="$1" count=128
+    [ "$offset" -lt "$count" ] && count="$offset"
+    tail -c "+$((offset - count + 1))" "$LSB_SINGBOX_LOG" |
+        head -c "$count" | sha256sum | awk '{print $1}'
+}
+
+engine_access_mark() {
+    local offset="${1:-}" identity fingerprint
+    [ ! -L "$LSB_SINGBOX_LOG" ] || return 1
+    if [ ! -f "$LSB_SINGBOX_LOG" ]; then
+        printf '0:0 0 -\n' | atomic_write_file "$LSB_ACCESS_CURSOR" 600
+        return $?
+    fi
+    identity="$(stat -c '%d:%i' "$LSB_SINGBOX_LOG")" || return 1
+    [ -n "$offset" ] || offset="$(stat -c %s "$LSB_SINGBOX_LOG")" || return 1
+    fingerprint="$(engine_access_fingerprint "$offset")"
+    [ -n "$fingerprint" ] || return 1
+    printf '%s %s %s\n' "$identity" "$offset" "$fingerprint" | atomic_write_file "$LSB_ACCESS_CURSOR" 600
+}
+
+# Parse only terminal "inbound [packet] connection to" messages. A request
+# may later be rejected or fail. Never copy a raw line, source IP or username.
+engine_access_parse() {
+    local stage="$1" start="$2" span="$3"
+    {
+        tail -c "+$((start + 1))" "$LSB_SINGBOX_LOG" | head -c "$span"
+        # Delimit the snapshot even if its last line is incomplete.
+        printf '#'
+    } | LC_ALL=C LSB_STAGE="$stage" awk -v span="$span" '
+        {
+            seen += length($0) + 1
+            if (seen > span) next
+            complete = seen
+        }
+        $4 != "INFO" || $1 !~ /^[+-][0-9][0-9][0-9][0-9]$/ { next }
+        $2 !~ /^20[0-9][0-9]-[01][0-9]-[0-3][0-9]$/ || $3 !~ /^[0-2][0-9]:[0-5][0-9]:[0-5][0-9]$/ { next }
+        {
+            i = 5
+            if ($i ~ /^\[[0-9]+$/ && $(i+1) ~ /\]$/) i += 2
+            if ($i !~ /^inbound\/(vless|shadowsocks|hysteria2|tuic|anytls|trojan|socks)\[[A-Za-z0-9_]+\]:$/) next
+            bracket = index($i, "[")
+            proto = substr($i, 9, bracket - 9)
+            tag = substr($i, bracket + 1, length($i) - bracket - 2)
+            i++
+            if ($i ~ /^\[[^][]+\]$/) i++
+            if ($i != "inbound") next
+            i++
+            net = "tcp"
+            if ($i == "packet") { net = "udp"; i++ }
+            if (i + 2 != NF || $i != "connection" || $(i+1) != "to") next
+
+            if ($NF !~ /:[0-9]+$/ || length($NF) > 260) next
+            host = $NF
+            sub(/:[0-9]+$/, "", host)
+            port = substr($NF, length(host) + 2)
+            if (length(port) > 5 || port+0 < 1 || port+0 > 65535) next
+            if (host ~ /^\[[0-9A-Fa-f:.]+\]$/) host = substr(host, 2, length(host)-2)
+            else if (host !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/) next
+
+            if (day != $2) {
+                if (file != "") close(file)
+                day = $2
+                file = ENVIRON["LSB_STAGE"] "/access-" day ".log"
+            }
+            printf "%sT%s%s\t%s\t%s\t%s\t%s\t%d\n", day, $3, $1, tag, proto, net, tolower(host), port >> file
+        }
+        END {
+            if (file != "") close(file)
+            if (seen != span + 2) exit 1
+            printf "%.0f\n", complete
+        }
+    '
+}
+
+# Caller holds the project lock. Append only complete records, before log trimming.
+engine_access_collect() (
+    umask 077
+    local identity size old="" start=0 sig="" stage count part dest day
+    [ -f "$LSB_SINGBOX_LOG" ] || return 0
+    [ ! -L "$LSB_SINGBOX_LOG" ] && engine_access_dir || return 1
+    identity="$(stat -c '%d:%i' "$LSB_SINGBOX_LOG")" || return 1
+    size="$(stat -c %s "$LSB_SINGBOX_LOG")" || return 1
+    if [ -f "$LSB_ACCESS_CURSOR" ]; then
+        IFS=' ' read -r old start sig < "$LSB_ACCESS_CURSOR" || return 1
+        is_uint "$start" || return 1
+        if [ "$old" != "$identity" ] || [ "$start" -gt "$size" ] ||
+            [ "$sig" != "$(engine_access_fingerprint "$start")" ]; then
+            start=0
+        fi
+    fi
+    if [ "$start" -lt "$size" ]; then
+        stage="$(mktemp -d "${LSB_ACCESS_LOG_DIR}/.batch.XXXXXX")" || return 1
+        trap 'rm -rf "$stage"' EXIT
+        count="$(engine_access_parse "$stage" "$start" "$((size - start))")" || return 1
+        is_uint "$count" && [ "$(stat -c '%d:%i' "$LSB_SINGBOX_LOG")" = "$identity" ] || return 1
+        # Check all destinations before appending, including a batch spanning midnight.
+        for part in "$stage"/access-*.log; do
+            [ -f "$part" ] || continue
+            day="${part##*/access-}"
+            if ! is_valid_date "${day%.log}"; then
+                rm -f "$part"
+                continue
+            fi
+            dest="${LSB_ACCESS_LOG_DIR}/${part##*/}"
+            if [ -e "$dest" ] || [ -L "$dest" ]; then
+                engine_access_file_safe "$dest" || return 1
+                chmod 600 "$dest" || return 1
+            fi
+        done
+        for part in "$stage"/access-*.log; do
+            [ -f "$part" ] || continue
+            cat "$part" >> "${LSB_ACCESS_LOG_DIR}/${part##*/}" || return 1
+        done
+        start=$((start + count))
+        engine_access_mark "$start" || return 1
+    fi
+    engine_trim_log "$start"
+)
+
+engine_access_expire() {
+    local cutoff path day
+    [ -d "$LSB_ACCESS_LOG_DIR" ] && [ ! -L "$LSB_ACCESS_LOG_DIR" ] || return 0
+    cutoff="$(db_get --arg today "$(today_ymd)" '
+        ($today | strptime("%Y-%m-%d") | mktime) - ((.meta.access_log_days // 7) - 1) * 86400
+        | strftime("%Y-%m-%d")')" || return 1
+    is_valid_date "$cutoff" || return 1
+    for path in "$LSB_ACCESS_LOG_DIR"/access-????-??-??.log; do
+        [ -f "$path" ] || continue
+        day="${path##*/access-}"
+        day="${day%.log}"
+        [ "$day" \< "$cutoff" ] && is_valid_date "$day" && engine_access_file_safe "$path" || continue
+        rm -f "$path" || return 1
+    done
+}
+
+engine_manage_logs() {
+    local enabled
+    enabled="$(db_get '.meta.access_log_enabled == true')" || return 1
+    # Continue honoring the retention window after logging is turned off.
+    if [ -f "$LSB_ACCESS_CURSOR" ]; then
+        engine_access_expire || log_warn "清理过期访问记录失败。"
+    fi
+    if [ "$enabled" = true ]; then
+        engine_access_collect || { log_warn "访问记录归档失败，请检查目录权限和剩余空间。"; return 1; }
+    else
+        engine_trim_log
+    fi
+}
+
+# Stage the log level without restarting the shared service. Remember the existing
+# end of the operational log so enabling the archive never imports earlier traffic.
+engine_access_set() {
+    local enabled="$1" snap rc=1
+    case "$enabled" in true|false) ;; *) return 1 ;; esac
+    [ -x "$LSB_SINGBOX_BIN" ] || { log_err "请先安装 sing-box，以便预检配置。"; return 1; }
+    lsb_lock_acquire 15 || return 1
+    if [ "$(db_get '.meta.access_log_enabled == true')" = "$enabled" ]; then
+        lsb_lock_release
+        return 0
+    fi
+    if [ "$enabled" = true ]; then
+        if ! engine_access_dir || ! engine_access_mark; then
+            lsb_lock_release
+            log_err "无法初始化访问记录目录或读取运行日志。"
+            return 1
+        fi
+    else
+        engine_manage_logs || log_warn "关闭前的最后一次同步未完成。"
+    fi
+    snap="$(db_snapshot_create)" || { lsb_lock_release; return 1; }
+    if db_mutate --argjson enabled "$enabled" '.meta.access_log_enabled = $enabled' && engine_render_config; then
+        db_snapshot_discard "$snap"
+        log_ok "设置已保存，未重启服务。新的运行日志级别在 sing-box 下次启动时生效。"
+        rc=0
+    else
+        db_snapshot_restore "$snap"
+        log_err "未能保存访问记录设置，已还原数据库。"
+    fi
+    lsb_lock_release
+    return "$rc"
+}
+
 # Symlink-safe log truncation (> 2MB -> keep last 200 lines)
 engine_trim_log() {
     [ ! -f "$LSB_SINGBOX_LOG" ] && return 0
     [ -L "$LSB_SINGBOX_LOG" ] && return 0
-    local sz
-    sz="$(wc -c < "$LSB_SINGBOX_LOG" 2>/dev/null || echo 0)"
+    local sz cursor="${1:-}" kept total
+    sz="$(stat -c %s "$LSB_SINGBOX_LOG" 2>/dev/null || echo 0)"
     if is_uint "$sz" && [ "$sz" -gt 2097152 ]; then
         local tmp
         tmp="$(mktemp "${LSB_LOG_DIR}/.trim.XXXXXX")" || return 0
-        tail -n 200 "$LSB_SINGBOX_LOG" > "$tmp" 2>/dev/null || true
-        if [ ! -L "$LSB_SINGBOX_LOG" ]; then
-            cat "$tmp" > "$LSB_SINGBOX_LOG" 2>/dev/null || true
+        if [ -n "$cursor" ]; then
+            # Only trim the processed prefix. Keep partial lines and any new
+            # requests that arrived while this batch was being archived.
+            head -c "$cursor" "$LSB_SINGBOX_LOG" | tail -n 200 > "$tmp" || { rm -f "$tmp"; return 1; }
+            kept="$(stat -c %s "$tmp")" || { rm -f "$tmp"; return 1; }
+            tail -c "+$((cursor + 1))" "$LSB_SINGBOX_LOG" >> "$tmp" || { rm -f "$tmp"; return 1; }
+            total="$(stat -c %s "$tmp")" || { rm -f "$tmp"; return 1; }
+            sz=$((cursor + total - kept))
+        else
+            tail -n 200 "$LSB_SINGBOX_LOG" > "$tmp" || { rm -f "$tmp"; return 1; }
+        fi
+        # If the tail changed again, defer trimming until the next pass.
+        if [ ! -L "$LSB_SINGBOX_LOG" ] && [ "$(stat -c %s "$LSB_SINGBOX_LOG")" = "$sz" ]; then
+            cat "$tmp" > "$LSB_SINGBOX_LOG" || { rm -f "$tmp"; return 1; }
+            if [ -n "$cursor" ]; then
+                engine_access_mark "$kept" || { rm -f "$tmp"; return 1; }
+            fi
         fi
         rm -f "$tmp"
     fi

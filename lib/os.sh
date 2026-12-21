@@ -62,7 +62,7 @@ os_detect() {
         LSB_IS_LXC=1
         LSB_VIRT="openvz"
     elif [ -r /proc/1/environ ]; then
-        _cv="$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | awk -F= '$1=="container"{print tolower($2); exit}')"
+        _cv="$(tr '\0' '\n' 2>/dev/null < /proc/1/environ | awk -F= '$1=="container"{print tolower($2); exit}')"
         case "$_cv" in
             lxc|lxc-libvirt) LSB_IS_LXC=1; LSB_VIRT="lxc" ;;
             docker|podman|oci) LSB_IS_LXC=1; LSB_VIRT="docker" ;;

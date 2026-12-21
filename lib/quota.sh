@@ -133,7 +133,7 @@ quota_run_cron() {
     trap 'exit 143' TERM
 
     os_detect
-    engine_trim_log
+    engine_manage_logs || true
     quota_sync_counters || true
 
     local need_apply=0

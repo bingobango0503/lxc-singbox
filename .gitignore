@@ -1,5 +1,6 @@
 # Local secrets & tokens (NEVER commit!)
 link.md
+.token
 *.token
 *.secret
 .env
@@ -12,3 +13,4 @@ link.md
 *~
 .DS_Store
 tests/.tmp/
+/logs/

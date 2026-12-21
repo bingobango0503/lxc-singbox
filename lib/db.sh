@@ -77,6 +77,8 @@ db_init() {
                 lxc_tcp_tune: false,
                 initialized: false,
                 log_level: $log_level,
+                access_log_enabled: false,
+                access_log_days: 7,
                 created_at: $now
             },
             security: {
@@ -106,6 +108,9 @@ db_validate_file() {
         (.schema_version | type == "number") and
         (.nodes | type == "array") and
         (.security | type == "object") and
+        (.meta.access_log_enabled == null or (.meta.access_log_enabled | type == "boolean")) and
+        (.meta.access_log_days == null or (.meta.access_log_days |
+            type == "number" and . == floor and . >= 1 and . <= 365)) and
         all(.nodes[]?;
             (.id | type == "string" and test("^[A-Za-z0-9_]+$")) and
             (.listen_port | type == "number" and . >= 1 and . <= 65535) and

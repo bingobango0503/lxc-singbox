@@ -234,6 +234,83 @@ menu_nodes() {
     done
 }
 
+menu_access_view() {
+    local day="" filter="" node="" file
+    prompt_input day "查询日期 YYYY-MM-DD" "$(today_ymd)" || return 0
+    is_valid_date "$day" || { log_err "无效日期。"; return 1; }
+    prompt_input filter "节点编号（如 n01，留空查看全部）" "" || return 0
+    case "$filter" in
+        "") ;;
+        *[!A-Za-z0-9_]*) log_err "无效节点编号。"; return 1 ;;
+        *) node="$(db_resolve_node_id "$filter" 2>/dev/null || printf '%s' "$filter")" ;;
+    esac
+    file="${LSB_ACCESS_LOG_DIR}/access-${day}.log"
+    if [ -L "$LSB_ACCESS_LOG_DIR" ] || ! engine_access_file_safe "$file"; then
+        log_info "当日暂无可读取的访问记录。"
+        return 0
+    fi
+    printf '\n时间（含时区）\t\t节点\t入站协议\t传输\t目标\t端口\n'
+    LC_ALL=C awk -F '\t' -v node="$node" '
+        NF == 6 && (node == "" || $2 == node) { rows[n % 50] = $0; n++ }
+        END {
+            for (i = (n > 50 ? n-50 : 0); i < n; i++) print rows[i % 50]
+            printf "匹配 %d 条，最多显示最近 50 条。\n", n
+        }
+    ' "$file"
+}
+
+menu_access_logs() {
+    local enabled days ch="" new_days=""
+    while true; do
+        enabled="$(db_get '.meta.access_log_enabled == true')"
+        days="$(db_get '.meta.access_log_days // 7')"
+        printf '\n%s=== 租户访问请求记录 ===%s\n' "$C_BOLD" "$C_RESET"
+        printf '归档%s，保留 %s 天，文件位于 %s/access-YYYY-MM-DD.log\n' \
+            "$( [ "$enabled" = true ] && echo 已开启 || echo 已关闭 )" "$days" "$LSB_ACCESS_LOG_DIR"
+        printf '按请求发生日期归档，包含被拒绝或失败的请求。仅能看到代理收到的域名或 IP。\n'
+        printf '  1) %s全部节点访问记录\n' "$( [ "$enabled" = true ] && echo 关闭 || echo 开启 )"
+        printf '  2) 按日期和节点查询\n'
+        printf '  3) 设置保留天数（1–365）\n'
+        printf '  4) 立即同步（定时任务正常运行时每 5 分钟自动同步）\n'
+        printf '  0) 返回\n'
+        prompt_input ch "请选择" "0" || return 0
+        case "$ch" in
+            1)
+                if [ "$enabled" = true ]; then
+                    confirm_yn "关闭后停止归档，已有文件继续按保留期清理。确认关闭？" n || continue
+                    engine_access_set false
+                else
+                    log_warn "将对全部节点启用 info 运行日志，增加磁盘写入。原始日志可能含来源 IP 和认证报错，请限制读取权限。"
+                    log_info "每日文件只保存时间、节点、协议、目标域名或 IP 及端口。请确认已告知使用者并有权记录。"
+                    confirm_yn "确认开启访问记录？" n || continue
+                    engine_access_set true
+                fi
+                ;;
+            2) menu_access_view ;;
+            3)
+                prompt_input new_days "保留天数（包含今天）" "$days" || continue
+                new_days="$(norm_uint "$new_days" 2>/dev/null || true)"
+                if [ -z "$new_days" ] || [ "$new_days" -lt 1 ] || [ "$new_days" -gt 365 ]; then
+                    log_err "请输入 1–365 的整数。"
+                elif confirm_yn "下次同步会清理超过 ${new_days} 天的每日记录，确定保存？" n; then
+                    db_mutate --argjson days "$new_days" '.meta.access_log_days = $days' && log_ok "保留期已更新。"
+                fi
+                ;;
+            4)
+                if [ "$enabled" != true ]; then
+                    log_info "访问记录尚未开启。"
+                elif lsb_lock_acquire 10; then
+                    engine_manage_logs && log_ok "已同步当前运行日志中可用的访问请求。"
+                    lsb_lock_release
+                fi
+                ;;
+            0) return 0 ;;
+            *) continue ;;
+        esac
+        press_any_key
+    done
+}
+
 # Submenu 2: Traffic & Oversell Dashboard
 menu_dashboard() {
     while true; do
@@ -243,6 +320,7 @@ menu_dashboard() {
         printf '  3) 设置本机月套餐参考总额 GB（仅用于计算超售率，不熔断）\n'
         printf '  4) 查看各节点当前实时在线来源 IP\n'
         printf '  5) 租户监控（访问策略 / TCP 连接数 / 拦截 / 配额与到期提醒）\n'
+        printf '  6) 租户访问记录（按日归档 / 查询 / 保留天数）\n'
         printf '  0) 返回主菜单\n'
         local ch=""
         prompt_input ch "请选择" "0" || return 0
@@ -301,6 +379,7 @@ EOF
                 press_any_key
                 ;;
             5) dashboard_show_access; press_any_key ;;
+            6) menu_access_logs ;;
             0) return 0 ;;
         esac
     done
@@ -502,17 +581,19 @@ menu_security() {
 # Submenu 4: Network & System Settings
 menu_system() {
     while true; do
-        local pub_h v4 v6 ost lvl
+        local pub_h v4 v6 ost lvl archive
         pub_h="$(db_get '.meta.public_host // ""')"
         v4="$(db_get '.meta.ipv4 // ""')"
         v6="$(db_get '.meta.ipv6 // ""')"
         ost="$(db_get '.meta.outbound_strategy // "auto"')"
         lvl="$(db_get '.meta.log_level // "error"')"
+        archive="$(db_get '.meta.access_log_enabled == true')"
 
         printf '\n%s=== 4. 系统与网络设置 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '虚拟化与网络拥塞   : %s  |  TCP 拥塞/队列: %s\n' "$(os_virt_label)" "$(os_tcp_net_summary)"
         printf '自定义对外地址/DDNS: %s  (探测 IPv4: %s | IPv6: %s)\n' "${pub_h:-未设置}" "${v4:-无}" "${v6:-无}"
         printf '出站 IP 策略       : %s   日志级别: %s\n' "$ost" "$lvl"
+        [ "$archive" = true ] && printf '访问记录已开启，运行日志使用 info。选项 4 将修改关闭访问记录后使用的级别。\n'
         hr
         printf '  1) 设置自定义对外公网 IP / DDNS 域名（用于导出链接）\n'
         printf '  2) 重新自动探测本机公网 IPv4 / IPv6\n'
@@ -579,6 +660,11 @@ menu_system() {
                     4) nl="info" ;;
                     *) nl="error" ;;
                 esac
+                if [ "$archive" = true ]; then
+                    db_mutate --arg l "$nl" '.meta.log_level = $l' && log_ok "已保存关闭访问记录后使用的日志级别。"
+                    press_any_key
+                    continue
+                fi
                 snap="$(db_snapshot_create)" || continue
                 if db_mutate --arg l "$nl" '.meta.log_level = $l' && engine_apply_all; then
                     db_snapshot_discard "$snap"
@@ -812,7 +898,7 @@ menu_main() {
     while true; do
         menu_header
         printf '  %s1)%s 节点 / 租户管理     %s— 新增 7 大协议 / 列表与到期 / 编辑限额 / 链接与二维码%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s2)%s 流量与超售看板      %s— 租户监控与提醒 / 超售分配占比 / 在线来源 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s2)%s 流量与超售看板      %s— 租户监控与提醒 / 访问记录 / 在线来源 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s3)%s 纯落地防直连与安全  %s— 屏蔽中国 IP 直连 / 中转白名单 / 出站防滥用%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s4)%s 系统与网络设置      %s— 本机向导 / 公网 IP / 出站策略 / 日志 / LXC 优化%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s5)%s 备份与换鸡迁移      %s— 一键打包备份 / 异机恢复无缝续命%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
