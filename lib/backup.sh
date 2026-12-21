@@ -77,7 +77,15 @@ backup_restore() {
         return 1
     fi
 
-    local wip
+    local wip restore_rules=0
+    if jq -e 'any(.nodes[]?; .block_cn_outbound == true)' "${stage}/db.json" >/dev/null; then
+        if ! engine_cn_rules_valid "${stage}/geo"; then
+            log_err "备份中的节点需要大陆域名和 IP 规则，但规则缺失或无法校验。当前配置未更改。"
+            rm -rf "$stage"
+            return 1
+        fi
+        restore_rules=1
+    fi
     for wip in $(jq -r '.security.whitelist_ips[]?' "${stage}/db.json" 2>/dev/null); do
         if ! is_valid_ip_or_cidr "$wip"; then
             rm -rf "$stage"
@@ -94,6 +102,18 @@ backup_restore() {
 
     lsb_lock_acquire 15 || { rm -rf "$stage"; return 1; }
     mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR"
+
+    if [ "$restore_rules" -eq 1 ]; then
+        local kind
+        for kind in geosite geoip; do
+            atomic_write_file "${LSB_GEO_DIR}/${kind}-cn.srs" 644 < "${stage}/geo/${kind}-cn.srs" || {
+                rm -rf "$stage"
+                lsb_lock_release
+                log_err "写入节点出站规则失败，未替换数据库。"
+                return 1
+            }
+        done
+    fi
 
     # Atomic copy of explicit regular files ONLY (never recursive cp of untrusted directory trees)
     atomic_write_file "$LSB_DB_FILE" 600 < "${stage}/db.json" || {
@@ -126,7 +146,7 @@ backup_restore() {
 
     # Refresh SSH ports of current host so cross-host migration NEVER locks out SSH
     local cur_ssh_json
-    cur_ssh_json="$(printf '%s\n' $(os_detect_ssh_ports) | jq -R 'tonumber' | jq -s '.')"
+    cur_ssh_json="$(os_detect_ssh_ports | jq -R 'split(" ") | map(tonumber)')"
     [ -n "$cur_ssh_json" ] && db_mutate --argjson sp "$cur_ssh_json" '.security.ssh_ports = $sp' >/dev/null 2>&1 || true
 
     local old_pub

@@ -34,8 +34,8 @@ assert_not_contains() {
 }
 
 printf '=== [1/7] Syntax Checks across sh / dash / busybox ash ===\n'
-ALL_SCRIPTS="${REPO_DIR}/install.sh ${REPO_DIR}/bin/lsb ${REPO_DIR}/tests/run_tests.sh"
-for f in "${REPO_DIR}"/lib/*.sh; do
+ALL_SCRIPTS="${REPO_DIR}/install.sh ${REPO_DIR}/bin/lsb"
+for f in "${REPO_DIR}"/lib/*.sh "${REPO_DIR}"/tests/*.sh; do
     ALL_SCRIPTS="${ALL_SCRIPTS} ${f}"
 done
 
@@ -77,6 +77,10 @@ export LSB_RUN_DIR="${TEST_ROOT}/run"
 . "${REPO_DIR}/lib/quota.sh"
 . "${REPO_DIR}/lib/backup.sh"
 . "${REPO_DIR}/lib/user_node.sh"
+
+# Never install a real service, create OS users or probe the host firewall during tests.
+engine_install_service() { return 0; }
+fw_probe_caps() { return 0; }
 
 if [ -n "${TEST_SINGBOX_BIN:-}" ] && [ -x "${TEST_SINGBOX_BIN:-}" ]; then
     LSB_SINGBOX_BIN="$TEST_SINGBOX_BIN"
@@ -285,6 +289,8 @@ if [ -x "$LSB_SINGBOX_BIN" ]; then
     assert_contains "$tbl_out" "永久" "node_list_table displays 永久 for non-expiring node"
     dashboard_show_oversell >/dev/null && ok "dashboard_show_oversell renders cleanly" || fail "dashboard_show_oversell error"
     un_print_host_quota_hint >/dev/null && ok "un_print_host_quota_hint renders cleanly" || fail "un_print_host_quota_hint error"
+
+    . "${REPO_DIR}/tests/access_tests.sh"
 else
     fail "TEST_SINGBOX_BIN not provided/executable; skipping live sing-box check"
 fi

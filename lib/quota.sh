@@ -144,8 +144,8 @@ quota_run_cron() {
         need_apply=1
     fi
 
-    # Weekly CN IP auto-refresh (covers both inbound blacklist AND outbound block_cn_outbound)
-    local cn_mode blk_cn_out cn_auto cn_ts now
+    # A list refresh alone must not restart sing-box or disconnect unrelated tenants.
+    local cn_mode blk_cn_out cn_auto cn_ts now refresh_rules=0
     cn_mode="$(db_get '.security.cn_block_mode // "off"')"
     blk_cn_out="$(db_get 'if .security.block_cn_outbound == null then false else .security.block_cn_outbound end')"
     cn_auto="$(db_get 'if .security.cn_auto_update == null then true else .security.cn_auto_update end')"
@@ -154,8 +154,8 @@ quota_run_cron() {
     now="$(date +%s)"
     if [ "$cn_auto" = "true" ] && { [ "$cn_mode" = "blacklist" ] || [ "$blk_cn_out" = "true" ]; }; then
         if [ $((now - cn_ts)) -gt 604800 ]; then
-            if fw_update_cn_lists >/dev/null 2>&1; then
-                need_apply=1
+            if fw_update_cn_lists >/dev/null 2>&1 && [ "$need_apply" -eq 0 ]; then
+                fw_apply >/dev/null 2>&1 || log_warn "大陆地址库已更新，防火墙应用失败。"
             fi
         fi
     fi
@@ -165,8 +165,21 @@ quota_run_cron() {
         quota_kill_blocked_ports
     fi
 
+    # Shared local rule-sets reload in place. Retry a failed weekly refresh at most hourly.
+    if [ "$cn_auto" = "true" ] && jq -e --argjson now "$now" '
+        any(.nodes[]?; .block_cn_outbound == true) and
+        ($now - (.security.cn_rules_updated_at // 0) >= 604800) and
+        ($now - (.security.cn_rules_attempt_at // 0) >= 3600)
+    ' "$LSB_DB_FILE" >/dev/null; then
+        db_mutate --argjson now "$now" '.security.cn_rules_attempt_at = $now' && refresh_rules=1
+    fi
+
     lsb_lock_release
     trap - EXIT INT TERM
+    # Do not keep a shared database lock across the two network downloads.
+    if [ "$refresh_rules" -eq 1 ]; then
+        engine_update_cn_rules >/dev/null || log_warn "节点出站规则刷新失败，稍后重试。"
+    fi
 }
 
 quota_run_boot() {

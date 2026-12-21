@@ -508,6 +508,125 @@ un_apply_or_rollback() {
     fi
 }
 
+un_parse_blocked_ports() {
+    jq -cen --arg input "$1" '
+        if $input == "0" then []
+        else $input | split(",") | map(
+            gsub("^\\s+|\\s+$"; "") |
+            if test("^[0-9]{1,5}$") and (tonumber >= 1 and tonumber <= 65535)
+            then tonumber else error("invalid port") end
+        ) | unique | select(length > 0) end
+    ' 2>/dev/null
+}
+
+# Stage outbound policy for the next normal start. Never restart the shared process
+# or clear the firewall just to edit a tenant's sing-box routes.
+node_save_access() {
+    local nid="$1" key="$2" value="$3" snap rc=1
+    case "$key" in
+        allow_cn_inbound) ;;
+        block_cn_outbound|blocked_ports)
+            [ -x "$LSB_SINGBOX_BIN" ] || { log_err "请先安装 sing-box，以便预检节点策略。"; return 1; }
+            ;;
+        *) return 1 ;;
+    esac
+    if [ "$key" = "block_cn_outbound" ] && [ "$value" = "true" ] &&
+        ! engine_cn_rules_valid "$LSB_GEO_DIR"; then
+        engine_update_cn_rules || return 1
+    fi
+
+    lsb_lock_acquire 15 || return 1
+    snap="$(db_snapshot_create)" || { lsb_lock_release; return 1; }
+    if db_mutate --arg id "$nid" --arg k "$key" --argjson v "$value" '
+        if ([.nodes[] | select(.id == $id)] | length) != 1 then error("unknown node")
+        elif $k == "allow_cn_inbound" and $v and .security.cn_block_mode != "blacklist"
+            then error("not in blacklist mode")
+        else (.nodes[] | select(.id == $id))[$k] = $v end
+    '; then
+        if [ "$key" = "allow_cn_inbound" ]; then
+            if [ "$(db_get '.security.cn_block_mode')" != "blacklist" ] || fw_apply_cn_exceptions; then
+                log_ok "已更新 ${nid} 的大陆入站例外，全局入站模式未改变。"
+                rc=0
+            fi
+        elif engine_render_config; then
+            log_ok "${nid} 出站策略已通过预检并保存，下次启动 sing-box 生效。"
+            log_info "本次未重启服务。如需手动生效，请在维护时段使用 6 → 2，重启会中断所有节点的连接。"
+            rc=0
+        fi
+    fi
+    if [ "$rc" -eq 0 ]; then
+        db_snapshot_discard "$snap"
+    else
+        db_snapshot_restore "$snap"
+        log_err "节点策略更新失败，已还原数据库。"
+    fi
+    lsb_lock_release
+    return "$rc"
+}
+
+node_edit_access() {
+    local nid="$1" mode allow block ports ch="" input="" value
+    mode="$(db_get '.security.cn_block_mode // "off"')"
+    allow="$(db_get --arg id "$nid" '.nodes[] | select(.id == $id) | .allow_cn_inbound == true')"
+    block="$(db_get --arg id "$nid" '.nodes[] | select(.id == $id) | .block_cn_outbound == true')"
+    ports="$(db_get --arg id "$nid" '.nodes[] | select(.id == $id) | (.blocked_ports // []) | join(",")')"
+    printf '\n%s=== %s 访问控制（已保存配置）===%s\n' "$C_BOLD" "$nid" "$C_RESET"
+    case "$mode" in
+        off) printf '  入站地区限制已关闭，允许大陆客户端连入。\n' ;;
+        whitelist) printf '  全局仅允许白名单中转，本节点的入站例外不生效。\n' ;;
+        blacklist) printf '  全局已屏蔽大陆直连，选项 3 可单独放行本节点。\n' ;;
+    esac
+    if [ "$(db_get '.security.block_cn_outbound == true')" = "true" ]; then
+        printf '  全局大陆 IP 出站限制已配置，关闭节点限制不会取消全局限制。\n'
+    fi
+    printf '  1) %s大陆网站及 IP 出站限制（IPv4 / IPv6）\n' "$( [ "$block" = true ] && echo 关闭 || echo 开启 )"
+    printf '  2) 设置禁用的出站目标端口（TCP / UDP，当前 %s）\n' "${ports:-无}"
+    printf '  3) %s本节点的大陆入站黑名单例外\n' "$( [ "$allow" = true ] && echo 取消 || echo 添加 )"
+    printf '  0) 返回\n'
+    printf '  选项 1、2 在 sing-box 下次启动时生效，不自动重启。\n'
+    prompt_input ch "请选择" "0" || return 0
+    case "$ch" in
+        1)
+            value=true
+            if [ "$block" = true ]; then
+                value=false
+            else
+                printf '  首次启用需下载 SagerNet 大陆域名和 IP 规则，仅按代理请求的目标匹配。\n'
+            fi
+            confirm_yn "确定修改 ${nid} 的大陆出站限制？" n || return 0
+            node_save_access "$nid" block_cn_outbound "$value"
+            ;;
+        2)
+            prompt_input input "用英文逗号分隔端口，如 25,465,587（0 清空）" "${ports:-0}" || return 0
+            value="$(un_parse_blocked_ports "$input")" || { log_err "请输入 1–65535 的整数端口列表或 0。"; return 1; }
+            confirm_yn "确定将 ${nid} 的禁用出站端口设为 ${value}？" n || return 0
+            node_save_access "$nid" blocked_ports "$value"
+            ;;
+        3)
+            value=true
+            if [ "$allow" = true ]; then
+                value=false
+            elif [ "$mode" != "blacklist" ]; then
+                log_warn "仅在全局入站黑名单模式下需要设置例外。"
+                return 0
+            fi
+            if [ "$mode" = "blacklist" ]; then
+                fw_probe_caps 0
+                if [ "$FW_BACKEND" = none ]; then
+                    log_warn "当前无防火墙权限，无法管理入站黑名单例外。"
+                    return 1
+                fi
+                log_warn "入站例外立即生效。请先确认所需的出站限制已生效。"
+                if [ "$(fw_cn_exception_method)" = rebuild ]; then
+                    log_warn "当前规则需重建防火墙，临时 IP 槽和丢包统计将清零。"
+                fi
+            fi
+            confirm_yn "确定修改 ${nid} 的大陆入站例外？" n || return 0
+            node_save_access "$nid" allow_cn_inbound "$value"
+            ;;
+    esac
+}
+
 node_manage_single() {
     node_list_table
     local cnt
@@ -582,6 +701,7 @@ node_manage_single() {
         printf '  9) 重置已用流量              10) 重置密码 / UUID / 密钥\n'
         printf ' 11) 查看当前实时在线来源 IP    12) 删除本节点\n'
         [ "$proto" = "vless-reality" ] && printf ' 13) 更换 Reality 伪装域名 (自动测速 Top 10)\n'
+        printf ' 14) 访问控制（禁止访问大陆网站 / 禁用目标端口 / 允许大陆连入）\n'
         printf '  0) 返回\n'
 
         local act="" snap=""
@@ -785,7 +905,7 @@ node_manage_single() {
                 local ips ip_drops
                 ips="$(fw_list_node_online_ips "$nid" "$lport")"
                 if [ -z "$ips" ]; then
-                    printf '  (当前无检测到活跃连接 IP — 仅统计通过认证产生实际流量的真实客户端)\n'
+                    printf '  (当前未检测到活跃连接 IP)\n'
                 else
                     printf '%s\n' "$ips" | awk '{ printf "  • %s\n", $1 }'
                 fi
@@ -825,6 +945,7 @@ node_manage_single() {
                     fi
                 fi
                 ;;
+            14) node_edit_access "$nid"; press_any_key ;;
             0) return 0 ;;
         esac
     done
@@ -880,6 +1001,53 @@ node_qr_interactive() {
     fi
     printf '\n%s节点链接：%s\n%s\n' "$C_BOLD" "$C_RESET" "$uri"
     proto_render_qr "$uri"
+}
+
+# Deliberately read-only. Usage comes from the existing quota sync. No logs or per-IP history.
+dashboard_show_access() {
+    printf '\n%s=== 租户监控与访问策略 ===%s\n' "$C_BOLD" "$C_RESET"
+    printf '流量取最近同步值。TCP 为已建立连接数，拦截按包统计，防火墙重载后清零。\n'
+    printf '策略显示已保存值。出站更改需等 sing-box 下次启动。横线表示不适用或暂无数据。\n'
+    jq -r --arg today "$(today_ymd)" --arg soon "$(date_add_days 7)" \
+        --argjson drops "$(fw_drop_packets_json)" --argjson tcp "$(fw_tcp_counts_json)" '
+        def display: if . == null then "-" else tostring end;
+        def usage:
+            if (.quota_bytes // 0) <= 0 then null else
+                ((((if .billing_mode == "out_only" then 0 else .used_up_bytes // 0 end)
+                    + (.used_down_bytes // 0)) * (.rate_multiplier // 1) * 100 / .quota_bytes) | floor)
+            end;
+        .security as $s |
+        "全局入站 \(if $s.cn_block_mode == "whitelist" then "仅白名单" elif $s.cn_block_mode == "blacklist" then "大陆黑名单" else "允许" end)  |  全局禁大陆 IP 出站 \(if $s.block_cn_outbound then "开" else "关" end)",
+        "全局防火墙拦截  大陆入站 \($drops.cnt_cn_drop|display)  非白名单 \($drops.cnt_wl_drop|display)  大陆出站 \($drops.cnt_cn_out_drop|display)  SMTP \($drops.cnt_smtp_drop|display)",
+        (if any(.nodes[]?; .block_cn_outbound == true) then
+            "节点大陆规则上次更新  " + (if ($s.cn_rules_updated_at // 0) > 0 then
+                ($s.cn_rules_updated_at | strflocaltime("%Y-%m-%d %H:%M")) else "未知" end) +
+            (if now - ($s.cn_rules_updated_at // 0) >= 604800 then "  规则已超过一周，可用 3 → 7 更新" else "" end)
+        else empty end),
+        (if (.nodes | length) == 0 then "暂无节点" else empty end),
+        (.nodes[] |
+            usage as $pct |
+            (.expire_date // "") as $exp |
+            ($drops["cnt_" + .id + "_ipdrop"]) as $denied |
+            (if .enabled != true or (.status // "active") != "active" or $tcp == null or
+                .protocol == "hysteria2" or .protocol == "tuic" then null
+             else ($tcp[.listen_port|tostring] // 0) end) as $connections |
+            [
+                (if .enabled != true then "手动停用" else empty end),
+                (if $pct >= 100 then "配额用尽" elif $pct >= 80 then "配额将尽" else empty end),
+                (if $exp == "" then empty elif $exp < $today then "已到期"
+                 elif $exp <= $soon then "7 天内到期" else empty end),
+                (if $denied > 0 then "有超 IP 拦截" else empty end),
+                (if (.max_conns // 0) > 0 and $connections >= .max_conns then "TCP 已达上限" else empty end)
+            ] as $alerts |
+            (if $s.cn_block_mode == "whitelist" then "仅白名单"
+             elif $s.cn_block_mode == "blacklist" and .allow_cn_inbound != true then "黑名单"
+             else "允许" end) as $in |
+            "\n[\(.id)]  TCP \($connections|display)  超 IP 拦截 \($denied|display)  配额 \(if $pct == null then "不限" else "\($pct)%" end)  到期 \(if $exp == "" then "永久" else $exp end)",
+            "  大陆入站 \($in)  节点禁访大陆 \(if .block_cn_outbound then "开" else "关" end)  禁用目标端口 \(if (.blocked_ports // [] | length) > 0 then .blocked_ports | join(",") else "无" end)",
+            (if ($alerts | length) > 0 then "  提醒  " + ($alerts | join(" / ")) else empty end)
+        )
+    ' "$LSB_DB_FILE"
 }
 
 dashboard_show_oversell() {

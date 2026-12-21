@@ -218,7 +218,7 @@ menu_nodes() {
     while true; do
         printf '\n%s=== 1. 节点 / 租户管理 ===%s\n' "$C_BOLD" "$C_RESET"
         printf '  1) 新增节点（7 大主流协议 + Reality 自动测速选 Top 10 域名）\n'
-        printf '  2) 节点 / 租户列表与编辑（备注/限额/限速/连接数/IP/到期/重置/删除）\n'
+        printf '  2) 节点 / 租户列表与编辑（访问控制/限额/限速/连接数/IP/到期/重置/删除）\n'
         printf '  3) 查看 / 导出节点分享链接\n'
         printf '  4) 生成节点二维码（按需单独生成）\n'
         printf '  0) 返回主菜单\n'
@@ -242,6 +242,7 @@ menu_dashboard() {
         printf '  2) 立即同步内核实时流量 & 检查到期/配额\n'
         printf '  3) 设置本机月套餐参考总额 GB（仅用于计算超售率，不熔断）\n'
         printf '  4) 查看各节点当前实时在线来源 IP\n'
+        printf '  5) 租户监控（访问策略 / TCP 连接数 / 拦截 / 配额与到期提醒）\n'
         printf '  0) 返回主菜单\n'
         local ch=""
         prompt_input ch "请选择" "0" || return 0
@@ -299,6 +300,7 @@ EOF
                 fi
                 press_any_key
                 ;;
+            5) dashboard_show_access; press_any_key ;;
             0) return 0 ;;
         esac
     done
@@ -323,7 +325,15 @@ menu_security() {
         elif [ "$cn_mode" = "whitelist" ]; then
             printf '实时拦截统计 : 非白名单已拦截 %s 包\n' "$(fw_get_counter_packets cnt_wl_drop 2>/dev/null || echo 0)"
         fi
-        printf '出站防滥用   : 禁内网SSRF=%s | 禁SMTP发信=%s | 禁回国出站=%s\n' "$blk_priv" "$blk_smtp" "$blk_cn_out"
+        printf '全局出站配置  : 禁内网SSRF=%s | 禁SMTP发信=%s | 禁大陆 IP=%s\n' "$blk_priv" "$blk_smtp" "$blk_cn_out"
+        if { [ "$blk_smtp" = true ] || [ "$blk_cn_out" = true ]; } && ! fw_has_uid_filter; then
+            log_warn "当前环境缺少 nftables UID 过滤或专用服务用户，全局 SMTP 和大陆出站拦截不可用。"
+        fi
+        if [ "$blk_cn_out" = true ] && { [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ] || [ ! -s "${LSB_GEO_DIR}/cn_v6.txt" ]; }; then
+            log_warn "全局大陆出站 IP 库不完整，请用选项 5 更新。"
+        fi
+        printf '大陆入站黑名单例外节点  %s\n' "$(db_get '[.nodes[]? | select(.allow_cn_inbound == true) | .id] | join(", ") | if . == "" then "无" else . end')"
+        printf '单节点限制请用 1 → 2 → 节点编号 → 14，可允许大陆连入并禁止访问大陆网站。\n'
         hr
         printf '  1) 开启「屏蔽中国 IP 直连」（黑名单模式，纯落地推荐）\n'
         printf '  2) 开启「仅允许指定中转 IP 连入」（白名单模式，极严防扫）\n'
@@ -331,6 +341,7 @@ menu_security() {
         printf '  4) 管理白名单 IP / CIDR（放行中转机或管理员直连 IP）\n'
         printf '  5) 立即更新中国大陆 IPv4+IPv6 地址库\n'
         printf '  6) 切换出站防滥用开关（SSRF / SMTP / 禁回国出站）\n'
+        printf '  7) 更新节点出站规则（大陆域名及双栈 IP，不重启服务）\n'
         printf '  0) 返回主菜单\n'
 
         local ch="" snap=""
@@ -416,7 +427,7 @@ menu_security() {
             5)
                 if fw_update_cn_lists; then
                     if [ "$cn_mode" != "off" ] || [ "$blk_cn_out" = "true" ]; then
-                        fw_apply || true
+                        fw_apply || log_err "大陆 IP 库已下载，防火墙规则应用失败。"
                     fi
                 fi
                 press_any_key
@@ -424,7 +435,7 @@ menu_security() {
             6)
                 printf '\n  1) 切换 禁止代理访问本机/内网私有 IP (SSRF防护) [当前: %s]\n' "$blk_priv"
                 printf '  2) 切换 禁止代理发 SMTP 垃圾邮件 (25/465/587)    [当前: %s]\n' "$blk_smtp"
-                printf '  3) 切换 禁止租户通过落地机出站访问中国大陆 IP     [当前: %s]\n' "$blk_cn_out"
+                printf '  3) 切换 全局禁止出站访问中国大陆 IP（不拦客户端回包） [当前: %s]\n' "$blk_cn_out"
                 local sc=""
                 prompt_input sc "请选择 [1-3, 0返回]" "0" || continue
                 case "$sc" in
@@ -438,6 +449,11 @@ menu_security() {
                         fi
                         ;;
                     2)
+                        if [ "$blk_smtp" != true ] && ! fw_has_uid_filter; then
+                            log_err "当前环境不支持全局 SMTP 规则，可在节点访问控制中设置禁用目标端口。"
+                            press_any_key
+                            continue
+                        fi
                         snap="$(db_snapshot_create)" || continue
                         if db_mutate '.security.block_smtp_outbound = ((if .security.block_smtp_outbound == null then true else .security.block_smtp_outbound end) | not)' && fw_apply; then
                             db_snapshot_discard "$snap"
@@ -447,8 +463,21 @@ menu_security() {
                         fi
                         ;;
                     3)
-                        if [ "$blk_cn_out" != "true" ] && [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ]; then
-                            fw_update_cn_lists || { press_any_key; continue; }
+                        confirm_yn "此操作影响全部节点的 IP 出站限制，确定继续？" n || continue
+                        if [ "$blk_cn_out" != true ]; then
+                            if ! fw_has_uid_filter; then
+                                log_err "当前环境不支持全局 UID 过滤，请使用节点访问控制。"
+                                press_any_key
+                                continue
+                            fi
+                            if [ ! -s "${LSB_GEO_DIR}/cn_v4.txt" ] || [ ! -s "${LSB_GEO_DIR}/cn_v6.txt" ]; then
+                                fw_update_cn_lists || { press_any_key; continue; }
+                                if [ ! -s "${LSB_GEO_DIR}/cn_v6.txt" ]; then
+                                    log_err "IPv6 地址库缺失，未开启全局大陆出站限制。"
+                                    press_any_key
+                                    continue
+                                fi
+                            fi
                         fi
                         snap="$(db_snapshot_create)" || continue
                         if db_mutate '.security.block_cn_outbound = ((if .security.block_cn_outbound == null then false else .security.block_cn_outbound end) | not)' && fw_apply; then
@@ -459,6 +488,10 @@ menu_security() {
                         fi
                         ;;
                 esac
+                press_any_key
+                ;;
+            7)
+                engine_update_cn_rules && log_ok "节点出站规则已更新。"
                 press_any_key
                 ;;
             0) return 0 ;;
@@ -779,7 +812,7 @@ menu_main() {
     while true; do
         menu_header
         printf '  %s1)%s 节点 / 租户管理     %s— 新增 7 大协议 / 列表与到期 / 编辑限额 / 链接与二维码%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
-        printf '  %s2)%s 流量与超售看板      %s— 实时流量统计 / 超售分配占比 / 实时在线来源 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '  %s2)%s 流量与超售看板      %s— 租户监控与提醒 / 超售分配占比 / 在线来源 IP%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s3)%s 纯落地防直连与安全  %s— 屏蔽中国 IP 直连 / 中转白名单 / 出站防滥用%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s4)%s 系统与网络设置      %s— 本机向导 / 公网 IP / 出站策略 / 日志 / LXC 优化%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"
         printf '  %s5)%s 备份与换鸡迁移      %s— 一键打包备份 / 异机恢复无缝续命%s\n' "$C_GREEN" "$C_RESET" "$C_CYAN" "$C_RESET"

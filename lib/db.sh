@@ -5,7 +5,14 @@
 
 db_init() {
     mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR" "$LSB_NFT_DIR" "$LSB_BACKUP_DIR" "$LSB_LOG_DIR"
-    chmod 700 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_BACKUP_DIR" 2>/dev/null || true
+    # Keep the service user's directory access across menu launches and rule-set reloads.
+    chmod 700 "$LSB_BACKUP_DIR" 2>/dev/null || true
+    if id "$LSB_SVC_USER" >/dev/null 2>&1 &&
+        chown root:"$LSB_SVC_USER" "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR" 2>/dev/null; then
+        chmod 750 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_GEO_DIR" 2>/dev/null || true
+    else
+        chmod 700 "$LSB_ETC_DIR" "$LSB_CERT_DIR" 2>/dev/null || true
+    fi
 
     if [ -f "$LSB_DB_FILE" ] && jq -e '.schema_version' "$LSB_DB_FILE" >/dev/null 2>&1; then
         local sv
@@ -40,7 +47,7 @@ db_init() {
     now="$(date +%s)"
     ram_mb="$(os_detect_ram_mb)"
     host_name="$(hostname 2>/dev/null || echo "lxc-node")"
-    ssh_ports_json="$(printf '%s\n' $(os_detect_ssh_ports) | jq -R 'tonumber' | jq -s '.')"
+    ssh_ports_json="$(os_detect_ssh_ports | jq -R 'split(" ") | map(tonumber)')"
     [ -z "$ssh_ports_json" ] && ssh_ports_json='[22]'
 
     local default_log="error"
@@ -101,7 +108,11 @@ db_validate_file() {
         (.security | type == "object") and
         all(.nodes[]?;
             (.id | type == "string" and test("^[A-Za-z0-9_]+$")) and
-            (.listen_port | type == "number" and . >= 1 and . <= 65535)
+            (.listen_port | type == "number" and . >= 1 and . <= 65535) and
+            (.allow_cn_inbound == null or (.allow_cn_inbound | type == "boolean")) and
+            (.block_cn_outbound == null or (.block_cn_outbound | type == "boolean")) and
+            (.blocked_ports == null or (.blocked_ports | type == "array" and
+                all(.[]; type == "number" and . == floor and . >= 1 and . <= 65535)))
         ) and
         all((.security.ssh_ports // [])[]; type == "number" and . >= 1 and . <= 65535)
     ' "$f" >/dev/null 2>&1
@@ -175,7 +186,7 @@ db_resolve_node_id() {
 db_snapshot_create() {
     local snap
     snap="$(mktemp "${LSB_ETC_DIR}/.snap.XXXXXX")" || return 1
-    cp -p "$LSB_DB_FILE" "$snap"
+    cp -p "$LSB_DB_FILE" "$snap" || { rm -f "$snap"; return 1; }
     printf '%s\n' "$snap"
 }
 

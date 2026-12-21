@@ -60,10 +60,10 @@ engine_ensure_self_cert() {
 # LSB_LOG_DIR stays owned by root:lsb (0750) so unprivileged `lsb` CANNOT plant symlinks in it;
 # sing-box.log itself is pre-created as regular file owned by lsb:lsb (0640).
 engine_fix_permissions() {
-    mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR"
+    mkdir -p "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" "$LSB_GEO_DIR"
     if id "$LSB_SVC_USER" >/dev/null 2>&1; then
-        chown root:"$LSB_SVC_USER" "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" 2>/dev/null || true
-        chmod 750 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" 2>/dev/null || true
+        chown root:"$LSB_SVC_USER" "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" "$LSB_GEO_DIR" 2>/dev/null || true
+        chmod 750 "$LSB_ETC_DIR" "$LSB_CERT_DIR" "$LSB_LOG_DIR" "$LSB_GEO_DIR" 2>/dev/null || true
         [ -f "$LSB_CFG_FILE" ] && chown root:"$LSB_SVC_USER" "$LSB_CFG_FILE" 2>/dev/null && chmod 640 "$LSB_CFG_FILE" 2>/dev/null || true
         [ -f "${LSB_CERT_DIR}/self.key" ] && chown root:"$LSB_SVC_USER" "${LSB_CERT_DIR}/self.key" 2>/dev/null && chmod 640 "${LSB_CERT_DIR}/self.key" 2>/dev/null || true
         [ -f "${LSB_CERT_DIR}/self.cer" ] && chmod 644 "${LSB_CERT_DIR}/self.cer" 2>/dev/null || true
@@ -173,6 +173,57 @@ engine_install_binary() {
     return 0
 }
 
+# Optional tenant controls use local sing-box rules, independent of the host firewall.
+# A download must parse with the installed engine and cover domains and both IP families.
+engine_cn_rules_valid() {
+    local dir="$1" kind target
+    [ -x "$LSB_SINGBOX_BIN" ] || return 1
+    for kind in geosite geoip; do
+        [ -s "${dir}/${kind}-cn.srs" ] && [ ! -L "${dir}/${kind}-cn.srs" ] || return 1
+    done
+    for target in www.baidu.com 114.114.114.114 2400:3200::1; do
+        case "$target" in
+            www.*) kind=geosite ;;
+            *) kind=geoip ;;
+        esac
+        # "rule-set match" also exits 0 on a miss, with no output.
+        "$LSB_SINGBOX_BIN" rule-set match -f binary "${dir}/${kind}-cn.srs" "$target" 2>&1 |
+            grep -q '^match ' || return 1
+    done
+}
+
+engine_update_cn_rules() {
+    local stage kind rc=1
+    [ -x "$LSB_SINGBOX_BIN" ] || { log_err "需先安装 sing-box 才能校验出站规则。"; return 1; }
+    mkdir -p "$LSB_GEO_DIR" || return 1
+    stage="$(mktemp -d "${LSB_ETC_DIR}/.rules.XXXXXX")" || return 1
+    log_info "正在下载节点出站规则（SagerNet geosite-cn / geoip-cn）..."
+    for kind in geosite geoip; do
+        http_download "https://raw.githubusercontent.com/SagerNet/sing-${kind}/rule-set/${kind}-cn.srs" \
+            "${stage}/${kind}-cn.srs" 10 || {
+                rm -rf "$stage"
+                log_err "下载 ${kind}-cn 失败，保留原规则。"
+                return 1
+            }
+    done
+    if ! engine_cn_rules_valid "$stage"; then
+        rm -rf "$stage"
+        log_err "大陆域名或双栈 IP 规则下载、校验失败，保留原规则。"
+        return 1
+    fi
+    # Local rule-sets reload on atomic replacement, without restarting the shared service.
+    lsb_lock_acquire 15 || { rm -rf "$stage"; return 1; }
+    if chmod 644 "$stage"/*.srs && mv -f "$stage"/*.srs "$LSB_GEO_DIR/" &&
+        db_mutate --argjson now "$(date +%s)" '.security.cn_rules_updated_at = $now'; then
+        rc=0
+    else
+        log_err "保存节点出站规则或更新时间失败。"
+    fi
+    lsb_lock_release
+    rm -rf "$stage"
+    return "$rc"
+}
+
 # Render sing-box 1.12-1.14+ config.json from db.json and validate via `sing-box check`
 engine_render_config() {
     local listen_addr cert_path key_path tmp_cfg
@@ -192,6 +243,7 @@ engine_render_config() {
         --arg cert "$cert_path" \
         --arg key "$key_path" \
         --arg log_file "$LSB_SINGBOX_LOG" \
+        --arg geo "$LSB_GEO_DIR" \
         '
         (.meta.log_level // "error") as $lvl |
         (.meta.outbound_strategy // "auto") as $ost |
@@ -341,6 +393,27 @@ engine_render_config() {
                  { strategy: $ost }
               else {} end));
 
+        active_nodes as $active |
+        [$active[] | select(.block_cn_outbound == true) | .id] as $cn |
+        def cn_sets:
+            ["geosite-cn", "geoip-cn"] | map({
+                type: "local", tag: ., format: "binary", path: ($geo + "/" + . + ".srs")
+            });
+        def tenant_rules:
+            [
+                ($active[] | select((.blocked_ports // []) | length > 0) |
+                    {inbound: [.id], port: .blocked_ports, action: "reject"}),
+                (if ($cn | length) > 0 then
+                    {inbound: $cn, rule_set: ["geosite-cn"], action: "reject"}
+                 else empty end),
+                (if $blk_priv then resolve_rule, {ip_is_private: true, action: "reject"}
+                 elif ($cn | length) > 0 then resolve_rule + {inbound: $cn}
+                 else empty end),
+                (if ($cn | length) > 0 then
+                    {inbound: $cn, rule_set: ["geoip-cn"], action: "reject"}
+                 else empty end)
+            ];
+
         {
             log: (if $lvl == "disabled" then
                 { disabled: true, level: "error" }
@@ -352,7 +425,7 @@ engine_render_config() {
                     { type: "local", tag: "dns-local" }
                 ]
             },
-            inbounds: (active_nodes | map(build_inbound)),
+            inbounds: ($active | map(build_inbound)),
             outbounds: [
                 ({
                     type: "direct",
@@ -361,11 +434,11 @@ engine_render_config() {
                     { domain_resolver: { server: "dns-local", strategy: $ost } }
                 else {} end))
             ],
-            route: {
+            route: ({
                 default_domain_resolver: "dns-local",
                 final: "direct",
-                rules: (if $blk_priv then [ resolve_rule, { ip_is_private: true, action: "reject" } ] else [] end)
-            }
+                rules: tenant_rules
+            } + (if ($cn | length) > 0 then {rule_set: cn_sets} else {} end))
         }
         ' "$LSB_DB_FILE" > "$tmp_cfg" || { rm -f "$tmp_cfg"; log_err "渲染 sing-box 配置失败。"; return 1; }
 
@@ -379,7 +452,7 @@ engine_render_config() {
     fi
 
     chmod 640 "$tmp_cfg" 2>/dev/null || chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$LSB_CFG_FILE"
+    mv -f "$tmp_cfg" "$LSB_CFG_FILE" || { rm -f "$tmp_cfg"; return 1; }
     engine_fix_permissions
     return 0
 }

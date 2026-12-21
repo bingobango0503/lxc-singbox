@@ -274,18 +274,100 @@ fw_read_counters_json() {
     echo "{}"
 }
 
-# Read single named nftables counter packet count (for CN/whitelist/max_ips drop diagnostics; ~120B JSON)
+# Read only counters, never expand CIDR sets or dump connections into the dashboard.
+fw_drop_packets_json() {
+    nft -j list counters table inet "$LSB_NFT_TABLE" 2>/dev/null | jq -cn '
+        reduce (inputs.nftables[]?.counter | select(.name? | strings | endswith("_ipdrop") or endswith("_drop")))
+        as $c ({}; .[$c.name] = $c.packets)
+    ' 2>/dev/null || echo '{}'
+}
+
+# One pass over both TCP tables. Only return counts for managed local ports.
+fw_tcp_counts_json() {
+    local file
+    set --
+    for file in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$file" ] && set -- "$@" "$file"
+    done
+    [ "$#" -gt 0 ] || { echo null; return; }
+    db_get '.nodes[]?.listen_port' | LC_ALL=C awk '
+        FILENAME == "-" { ports[sprintf("%04X", $1)] = $1; next }
+        $4 == "01" {
+            split($2, a, ":")
+            if (a[2] in ports) counts[ports[a[2]]]++
+        }
+        END {
+            printf "{"
+            for (p in counts) { printf "%s\"%s\":%d", sep, p, counts[p]; sep = "," }
+            print "}"
+        }
+    ' - "$@"
+}
+
+# An unavailable counter is different from zero dropped packets.
 fw_get_counter_packets() {
     local cname="$1"
     fw_probe_caps 0
     if [ "$FW_BACKEND" = "nftables" ] && [ "$CAP_NFT_COUNTER" -eq 1 ]; then
-        nft -j list counter table inet "$LSB_NFT_TABLE" "$cname" 2>/dev/null \
-            | jq -r '.nftables[]? | select(.counter != null) | .counter.packets // 0' 2>/dev/null \
-            | head -n 1 \
-            | awk '{ print ($1 ~ /^[0-9]+$/ ? $1 : 0) }'
-        return 0
+        nft -j list counter inet "$LSB_NFT_TABLE" "$cname" 2>/dev/null \
+            | jq -nr 'first(inputs.nftables[]?.counter.packets | numbers) // "暂无数据"' 2>/dev/null && return 0
     fi
-    echo "0"
+    echo "暂无数据"
+}
+
+fw_has_uid_filter() {
+    fw_probe_caps 0
+    [ "$FW_BACKEND" = "nftables" ] && [ "$CAP_NFT_SKUID" -eq 1 ] &&
+        [ "$(id -u "$LSB_SVC_USER" 2>/dev/null || echo 0)" -gt 0 ]
+}
+
+fw_cn_exception_ports() {
+    db_get '[.nodes[]? | select(.allow_cn_inbound == true and .enabled == true and
+        (.status // "active") == "active") | .listen_port] | unique | map(tostring) | join(", ")'
+}
+
+# Refresh only the exception set. Leave counters, IP slots, quotas and sessions intact.
+fw_cn_exception_method() {
+    if [ "$FW_BACKEND" = nftables ]; then
+        if nft list set inet "$LSB_NFT_TABLE" cn_exempt_ports >/dev/null 2>&1; then
+            echo update
+            return
+        fi
+        # Older tables can gain the set in place unless the old UID rule would block replies.
+        if [ "$(db_get '.security.block_cn_outbound == true')" = false ] &&
+            nft list chain inet "$LSB_NFT_TABLE" cn_check >/dev/null 2>&1; then
+            echo attach
+            return
+        fi
+    fi
+    echo rebuild
+}
+
+fw_apply_cn_exceptions() {
+    local ports method
+    fw_probe_caps 0
+    if [ "$FW_BACKEND" = none ]; then
+        log_err "没有防火墙权限，无法应用入站例外。"
+        return 1
+    fi
+    method="$(fw_cn_exception_method)"
+    if [ "$method" = rebuild ]; then
+        fw_apply
+        return $?
+    fi
+    ports="$(fw_cn_exception_ports)" || return 1
+    {
+        if [ "$method" = attach ]; then
+            printf 'add set inet %s cn_exempt_ports { type inet_service; }\n' "$LSB_NFT_TABLE"
+            printf 'insert rule inet %s cn_check tcp dport @cn_exempt_ports return\n' "$LSB_NFT_TABLE"
+            printf 'insert rule inet %s cn_check udp dport @cn_exempt_ports return\n' "$LSB_NFT_TABLE"
+        else
+            printf 'flush set inet %s cn_exempt_ports\n' "$LSB_NFT_TABLE"
+        fi
+        if [ -n "$ports" ]; then
+            printf 'add element inet %s cn_exempt_ports { %s }\n' "$LSB_NFT_TABLE" "$ports"
+        fi
+    } | nft -f -
 }
 
 # Render isolated `table inet lsb` nftables ruleset.
@@ -400,7 +482,14 @@ EOF
         printf '        %s\n' "$wl_drop_act"
         printf '    }\n'
     elif [ "$cn_mode" = "blacklist" ]; then
+        local exempt_ports
+        exempt_ports="$(fw_cn_exception_ports)" || return 1
+        printf '\n    set cn_exempt_ports {\n        type inet_service\n'
+        [ -n "$exempt_ports" ] && printf '        elements = { %s }\n' "$exempt_ports"
+        printf '    }\n'
         printf '\n    chain cn_check {\n'
+        printf '        tcp dport @cn_exempt_ports return\n'
+        printf '        udp dport @cn_exempt_ports return\n'
         [ -n "$wl_v4" ] && printf '        ip saddr @whitelist_v4 return\n'
         [ -n "$wl_v6" ] && printf '        ip6 saddr @whitelist_v6 return\n'
         [ "$has_cn_v4" -eq 1 ] && printf '        ip saddr @cn_v4 %s\n' "$cn_drop_act"
@@ -492,22 +581,34 @@ $node_lines
 EOF
     printf '    }\n'
 
-    # OUTPUT chain
+    # A reply to a mainland client must still pass through IP slots, quota and billing.
+    # Constrain only the UID drop rules to the original direction, never accept replies early.
+    local uid_num="" cn_out_act="drop" smtp_act="drop"
+    if [ "$CAP_NFT_SKUID" -eq 1 ]; then
+        uid_num="$(id -u "$LSB_SVC_USER" 2>/dev/null || true)"
+    fi
+    if is_uint "$uid_num" && [ "$uid_num" -gt 0 ] && [ "$CAP_NFT_COUNTER" -eq 1 ]; then
+        if [ "$blk_cn_out" = "true" ] && { [ "$has_cn_v4" -eq 1 ] || [ "$has_cn_v6" -eq 1 ]; }; then
+            printf '    counter cnt_cn_out_drop {}\n'
+            cn_out_act='counter name "cnt_cn_out_drop" drop'
+        fi
+        if [ "$blk_smtp" = "true" ]; then
+            printf '    counter cnt_smtp_drop {}\n'
+            smtp_act='counter name "cnt_smtp_drop" drop'
+        fi
+    fi
+
     printf '\n    chain output {\n'
     printf '        type filter hook output priority filter - 10; policy accept;\n'
     printf '        oifname "lo" accept\n'
 
-    if [ "$CAP_NFT_SKUID" -eq 1 ] && id "$LSB_SVC_USER" >/dev/null 2>&1; then
-        local uid_num
-        uid_num="$(id -u "$LSB_SVC_USER" 2>/dev/null || true)"
-        if is_uint "$uid_num"; then
-            if [ "$blk_smtp" = "true" ]; then
-                printf '        meta skuid %s tcp dport { 25, 465, 587 } drop\n' "$uid_num"
-            fi
-            if [ "$blk_cn_out" = "true" ]; then
-                [ "$has_cn_v4" -eq 1 ] && printf '        meta skuid %s ip daddr @cn_v4 drop\n' "$uid_num"
-                [ "$has_cn_v6" -eq 1 ] && printf '        meta skuid %s ip6 daddr @cn_v6 drop\n' "$uid_num"
-            fi
+    if is_uint "$uid_num" && [ "$uid_num" -gt 0 ]; then
+        if [ "$blk_smtp" = "true" ]; then
+            printf '        meta skuid %s ct direction original tcp dport { 25, 465, 587 } %s\n' "$uid_num" "$smtp_act"
+        fi
+        if [ "$blk_cn_out" = "true" ]; then
+            [ "$has_cn_v4" -eq 1 ] && printf '        meta skuid %s ct direction original ip daddr @cn_v4 %s\n' "$uid_num" "$cn_out_act"
+            [ "$has_cn_v6" -eq 1 ] && printf '        meta skuid %s ct direction original ip6 daddr @cn_v6 %s\n' "$uid_num" "$cn_out_act"
         fi
     fi
 
@@ -598,15 +699,16 @@ fw_apply_iptables_family() {
         wl_ips="$(db_get '.security.whitelist_ips[]? | select(contains(":") | not)')"
     fi
 
-    local node_lines nid proto port active
+    local node_lines nid proto port active allow_cn
     node_lines="$(jq -r '
         .nodes[]? |
         [ .id, .protocol, (.listen_port|tostring),
-          (if (.enabled == true and (.status // "active") == "active") then "1" else "0" end)
+          (if (.enabled == true and (.status // "active") == "active") then "1" else "0" end),
+          (.allow_cn_inbound == true | tostring)
         ] | join("\t")
     ' "$LSB_DB_FILE")"
 
-    while IFS='	' read -r nid proto port active; do
+    while IFS='	' read -r nid proto port active allow_cn; do
         [ -z "$nid" ] && continue
         local l4 protos p4 wip
         l4="$(fw_proto_l4 "$proto")"
@@ -623,7 +725,7 @@ fw_apply_iptables_family() {
                 done
                 "$ipt" -A LSB_IN -p "$p4" --dport "$port" -j DROP
             else
-                if [ "$cn_mode" = "blacklist" ] && [ -n "$ipset_name" ] && ipset list "$ipset_name" >/dev/null 2>&1; then
+                if [ "$cn_mode" = "blacklist" ] && [ "$allow_cn" != "true" ] && [ -n "$ipset_name" ] && ipset list "$ipset_name" >/dev/null 2>&1; then
                     for wip in $wl_ips; do
                         "$ipt" -A LSB_IN -p "$p4" --dport "$port" -s "$wip" -m comment --comment "lsb:${nid}:in" -j RETURN 2>/dev/null || true
                     done
@@ -664,7 +766,11 @@ fw_apply() {
         mkdir -p "$LSB_NFT_DIR"
         local tmp_nft
         tmp_nft="$(mktemp "${LSB_NFT_DIR}/.rules.XXXXXX")" || { lsb_lock_release; return 1; }
-        fw_render_nft_ruleset > "$tmp_nft"
+        if ! fw_render_nft_ruleset > "$tmp_nft"; then
+            rm -f "$tmp_nft"
+            lsb_lock_release
+            return 1
+        fi
 
         if ! nft --check -f "$tmp_nft" >/dev/null 2>&1; then
             log_err "nftables 规则预检失败，已保持原有规则不变。"
