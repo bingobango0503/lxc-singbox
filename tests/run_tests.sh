@@ -89,6 +89,7 @@ if [ -n "${TEST_SINGBOX_BIN:-}" ] && [ -x "${TEST_SINGBOX_BIN:-}" ]; then
 fi
 
 printf '\n=== [2/7] Core & OS Utility Tests ===\n'
+. "${REPO_DIR}/tests/package_tests.sh"
 version_ge "1.14.7" "1.12.0" && ok "version_ge 1.14.7 >= 1.12.0" || fail "version_ge 1.14.7 >= 1.12.0"
 version_ge "1.11.9" "1.12.0" && fail "version_ge 1.11.9 < 1.12.0" || ok "version_ge 1.11.9 < 1.12.0"
 assert_eq "$(format_bytes 0)" "0 B" "format_bytes 0"

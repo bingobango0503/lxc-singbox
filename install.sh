@@ -33,14 +33,15 @@ else
     exit 1
 fi
 
-mkdir -p "$LSB_ETC_DIR" "$LSB_LIB_DIR" "$(dirname "$LSB_BIN_PATH")"
-chmod 700 "$LSB_ETC_DIR" 2>/dev/null || true
+# Preserve the service user's access to an existing installation on early exit.
+(umask 077 && mkdir -p "$LSB_ETC_DIR") || exit 1
+mkdir -p "$LSB_LIB_DIR" "$(dirname "$LSB_BIN_PATH")" || exit 1
 
 pkg_is_present() {
     if [ "$PKG_MGR" = "apk" ]; then
         apk info -e "$1" >/dev/null 2>&1
     else
-        dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null | grep -q "install ok installed"
+        dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null | grep -Eq '^(install|hold) ok installed$'
     fi
 }
 
@@ -54,26 +55,31 @@ record_pkg() {
 
 # Always ensure verified HTTPS downloader (curl + ca-certificates); never rely on unverified BusyBox wget!
 ensure_verified_downloader() {
-    if command -v curl >/dev/null 2>&1 && pkg_is_present ca-certificates; then
-        return 0
+    local apt_rc=0 p
+    set --
+    pkg_is_present ca-certificates || set -- "$@" ca-certificates
+    if ! curl --version >/dev/null 2>&1; then
+        if pkg_is_present curl; then
+            err "curl 已安装但无法运行，请检查 PATH 和依赖库。"
+            return 1
+        fi
+        set -- "$@" curl
     fi
-    say "安装安全 HTTPS 下载依赖 (ca-certificates, curl)..."
+    [ "$#" -gt 0 ] || return 0
+    say "安装安全 HTTPS 下载依赖 ($*)..."
     if [ "$PKG_MGR" = "apk" ]; then
-        for p in ca-certificates curl; do
-            if ! pkg_is_present "$p"; then
-                apk add --no-cache "$p" >/dev/null 2>&1 || apk add --no-cache "$p" || return 1
-                record_pkg "$p"
-            fi
-        done
+        apk add --no-cache "$@" >/dev/null 2>&1 || apk add --no-cache "$@" || return 1
     else
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-        for p in ca-certificates curl; do
-            if ! pkg_is_present "$p"; then
-                DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq --no-install-recommends "$p" >/dev/null 2>&1 \
-                    || DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y --no-install-recommends "$p" || return 1
-                record_pkg "$p"
-            fi
-        done
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y --no-install-recommends "$@" </dev/null || apt_rc=$?
+    fi
+    for p do
+        if pkg_is_present "$p"; then record_pkg "$p"; fi
+    done
+    pkg_is_present ca-certificates || return 1
+    curl --version >/dev/null 2>&1 || return 1
+    if [ "$apt_rc" -ne 0 ]; then
+        say "警告，APT 返回 ${apt_rc}，但 HTTPS 下载依赖已可用。请运行 dpkg --audit 检查系统软件包。" >&2
     fi
 }
 
@@ -126,6 +132,22 @@ else
     sh -n "${TMP_STAGE}/lsb" || { err "主入口 lsb 语法校验失败"; exit 1; }
 fi
 
+# Check mandatory dependencies before replacing any installed entrypoints.
+# shellcheck source=lib/core.sh
+. "${TMP_STAGE}/lib/core.sh"
+# shellcheck source=lib/os.sh
+. "${TMP_STAGE}/lib/os.sh"
+
+os_detect
+RAM_MB="$(os_detect_ram_mb)"
+PROFILE="$(os_ram_profile_params "$RAM_MB")"
+log_info "检测到系统: ${LSB_OS} (${LSB_ARCH} / ${LSB_INIT}) | 容器可用内存: ${RAM_MB}MB | 自动档位: ${PROFILE}"
+
+pkg_install_tracked ca-certs curl jq || {
+    log_err "基础依赖 (ca-certificates / curl / jq) 检查失败，安装已中止。"
+    exit 1
+}
+
 for m in $MODULES; do
     chmod 644 "${TMP_STAGE}/lib/${m}"
     mv -f "${TMP_STAGE}/lib/${m}" "${LSB_LIB_DIR}/${m}"
@@ -135,10 +157,6 @@ cp "${TMP_STAGE}/lsb" "$BIN_TMP"
 chmod 755 "$BIN_TMP"
 mv -f "$BIN_TMP" "$LSB_BIN_PATH"
 
-# shellcheck source=lib/core.sh
-. "${LSB_LIB_DIR}/core.sh"
-# shellcheck source=lib/os.sh
-. "${LSB_LIB_DIR}/os.sh"
 # shellcheck source=lib/db.sh
 . "${LSB_LIB_DIR}/db.sh"
 # shellcheck source=lib/firewall.sh
@@ -148,18 +166,13 @@ mv -f "$BIN_TMP" "$LSB_BIN_PATH"
 # shellcheck source=lib/quota.sh
 . "${LSB_LIB_DIR}/quota.sh"
 
-os_detect
-RAM_MB="$(os_detect_ram_mb)"
-PROFILE="$(os_ram_profile_params "$RAM_MB")"
-log_info "检测到系统: ${LSB_OS} (${LSB_ARCH} / ${LSB_INIT}) | 容器可用内存: ${RAM_MB}MB | 自动档位: ${PROFILE}"
-
-pkg_install_tracked ca-certs curl jq || {
-    log_err "基础依赖 (ca-certificates / curl / jq) 安装失败。"
-    exit 1
-}
-
-# Always prefer nftables (even on Debian/Ubuntu where legacy iptables may already be present!)
-if ! command -v nft >/dev/null 2>&1; then
+# Do not trigger a pending bootloader configuration for an optional package.
+if [ "$LSB_PKG_MGR" = apt ] && dpkg-query -W -f='${Status}\n' grub-pc 2>/dev/null | grep -Eq ' (half-configured|half-installed|unpacked)$'; then
+    log_warn "grub-pc 尚未配置完成。请运行 dpkg --audit 并核实引导设备，脚本不会修复 GRUB。"
+    if ! pkg_dependency_ready nftables; then
+        log_warn "跳过可选的 nftables 安装，将使用本机已有防火墙能力。部分风控和计费功能可能不可用。"
+    fi
+elif ! pkg_dependency_ready nftables; then
     pkg_install_tracked nftables || log_warn "nftables 安装失败，将尝试自动降级。"
 fi
 

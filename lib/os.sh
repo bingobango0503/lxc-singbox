@@ -257,7 +257,7 @@ pkg_is_installed() {
     if [ "$LSB_PKG_MGR" = "apk" ]; then
         apk info -e "$pkg" >/dev/null 2>&1
     elif [ "$LSB_PKG_MGR" = "apt" ]; then
-        dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"
+        dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -Eq '^(install|hold) ok installed$'
     else
         return 1
     fi
@@ -312,8 +312,20 @@ pkg_record_installed() {
     fi
 }
 
+# A usable executable may come from outside the package manager. Only package
+# state, never the PATH check, determines what we can track for removal.
+pkg_dependency_ready() {
+    case "$1" in
+        jq) jq -ne 'true' >/dev/null 2>&1 ;;
+        curl) curl --version >/dev/null 2>&1 ;;
+        nftables) nft --version >/dev/null 2>&1 ;;
+        qrencode|libqrencode-tools) command -v qrencode >/dev/null 2>&1 ;;
+        *) pkg_is_installed "$1" ;;
+    esac
+}
+
 pkg_install_tracked() {
-    local missing="" logical real_pkg
+    local missing="" logical real_pkg unavailable="" apt_rc=0
 
     [ -z "$LSB_PKG_MGR" ] && os_detect
     if [ -z "$LSB_PKG_MGR" ]; then
@@ -323,9 +335,14 @@ pkg_install_tracked() {
 
     for logical in "$@"; do
         real_pkg="$(pkg_map_name "$logical")"
-        if ! pkg_is_installed "$real_pkg"; then
-            missing="${missing} ${real_pkg}"
+        if pkg_dependency_ready "$real_pkg"; then
+            continue
         fi
+        if pkg_is_installed "$real_pkg"; then
+            log_err "软件包 ${real_pkg} 已安装，但命令无法运行。请检查 PATH 和依赖库。"
+            return 1
+        fi
+        missing="${missing} ${real_pkg}"
     done
 
     missing="$(printf '%s' "$missing" | sed 's/^ *//')"
@@ -340,14 +357,13 @@ pkg_install_tracked() {
         fi
     elif [ "$LSB_PKG_MGR" = "apt" ]; then
         if [ "$LSB_APT_UPDATED" -eq 0 ]; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null >/dev/null 2>&1 || true
             LSB_APT_UPDATED=1
         fi
+        # APT can finish the requested packages, then fail configuring an
+        # unrelated pending package. Do not retry its maintainer scripts.
         # shellcheck disable=SC2086
-        if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq --no-install-recommends $missing >/dev/null 2>&1; then
-            # shellcheck disable=SC2086
-            DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y --no-install-recommends $missing || return 1
-        fi
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y --no-install-recommends $missing </dev/null || apt_rc=$?
     fi
 
     for real_pkg in $missing; do
@@ -355,6 +371,17 @@ pkg_install_tracked() {
             pkg_record_installed "$real_pkg"
         fi
     done
+    for logical in "$@"; do
+        real_pkg="$(pkg_map_name "$logical")"
+        pkg_dependency_ready "$real_pkg" || unavailable="${unavailable} ${real_pkg}"
+    done
+    if [ -n "$unavailable" ]; then
+        log_err "安装后仍不可用的依赖为${unavailable}。请检查上方的包管理器错误。"
+        return 1
+    fi
+    if [ "$apt_rc" -ne 0 ]; then
+        log_warn "APT 返回 ${apt_rc}，但所需依赖均已可用，继续安装。请运行 dpkg --audit 检查系统软件包。"
+    fi
     return 0
 }
 

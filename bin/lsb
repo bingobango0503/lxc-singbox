@@ -58,8 +58,8 @@ esac
 require_root
 os_detect
 
-if ! command -v jq >/dev/null 2>&1; then
-    log_warn "检测到未安装 jq，正在尝试自动安装..."
+if ! pkg_dependency_ready jq; then
+    log_warn "检测到 jq 不可用，正在检查依赖..."
     pkg_install_tracked jq || {
         log_err "安装 jq 失败，请手动安装后再运行 lsb。"
         exit 1
